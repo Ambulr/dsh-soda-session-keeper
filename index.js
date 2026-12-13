@@ -74,6 +74,9 @@ export function apply(ctx, config) {
       try {
         const agent = exec?.agent;
         if (!agent || isSubagent(agent)) return downstream;
+        // 写账：本会话自己写过的文件，收工时用来区分「自己改的」和「别处改的」
+        const written = extractWritePaths(exec?.name, exec?.arguments);
+        if (written.length) keeper.keeper.recordWrite(agent, written, Date.now());
         const message = keeper.keeper.takePending(agent);
         if (!message) return downstream;
         const additionalContexts = [message, ...(downstream?.additionalContexts ?? [])];
@@ -89,6 +92,29 @@ export function apply(ctx, config) {
   }
 
   return keeper;
+}
+
+/**
+ * 从写文件类工具的参数里取出目标路径。
+ * 认三种：write / edit（file_path）、apply_patch（patch 文本里的 File: 行）。
+ * 认不出的（命令里顺手写文件）不记，收工时按「无法证实」处理。
+ */
+function extractWritePaths(name, args) {
+  if (!args || typeof args !== 'object') return [];
+  if (name === 'write' || name === 'edit') {
+    const p = typeof args.file_path === 'string' ? args.file_path : args.path;
+    return typeof p === 'string' && p.trim() ? [p.trim()] : [];
+  }
+  if (name === 'apply_patch') {
+    const input = typeof args.input === 'string' ? args.input : '';
+    const out = [];
+    for (const match of input.matchAll(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/gm)) {
+      const p = match[1].trim();
+      if (p) out.push(p);
+    }
+    return out;
+  }
+  return [];
 }
 
 export function normalize(config) {

@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 
 const STATE_FILE_NAME = 'dsh-session-keeper-state.json';
 
@@ -43,6 +44,8 @@ export class Keeper {
     this.wasRunning = new Map();
     /** sessionId -> 本会话最近一次处于 running 的时间（用来识别「自己刚改的」） */
     this.lastRunningAt = new Map();
+    /** sessionId -> Map(相对路径 -> { mtime, size, at })：本会话自己写过的文件（写账） */
+    this.writeLog = new Map();
     /** agentId -> { text, at } —— 等下一次工具结果附带的提醒 */
     this.pending = new Map();
     this.lastError = null;
@@ -52,9 +55,74 @@ export class Keeper {
     this.cfg = cfg;
   }
 
+  /* ---------------- 写账：本会话自己写过哪些文件 ---------------- */
+
+  /**
+   * 工具写完文件后调一次（write / edit / apply_patch）。
+   * 记下「写完那一瞬间的样子」。收工时用它区分「自己写的」和「别处改的」——
+   * 写账有、而且文件之后没再被动过，才算自己写的。
+   */
+  recordWrite(agent, paths, now) {
+    const sid = sessionIdOf(agent);
+    if (!sid || !Array.isArray(paths) || paths.length === 0) return;
+    const cwd = cwdOf(agent);
+    let log = this.writeLog.get(sid);
+    if (!log) {
+      log = new Map();
+      this.writeLog.set(sid, log);
+    }
+    for (const raw of paths) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const abs = absOf(raw.trim(), cwd);
+      const rel = relOf(abs, cwd);
+      const st = statOf(abs);
+      if (st) log.set(rel, { mtime: Math.round(st.mtimeMs), size: st.size, at: now });
+      else log.delete(rel);
+    }
+  }
+
+  /* ---------------- 收工快照 ---------------- */
+
+  /**
+   * 一轮结束（running → idle）时拍快照：
+   *   - 跟上次基线比，变了的文件如果在写账里、且写完之后没再被改 → 自己写的，吸收；
+   *   - 否则算「别处改的」→ 记进 pendingExternal，等下一次开工再报（不打扰收工）。
+   * 快照同时存每个文件的 size + hash，供下一轮开工「重读确认」用。
+   */
+  closeTurn(agent, now) {
+    const sid = sessionIdOf(agent);
+    if (!sid) return;
+    const cwd = cwdOf(agent);
+    const roots = this.cfg.memoryPaths.length ? this.cfg.memoryPaths : defaultMemoryPaths(cwd);
+    const snapshot = scanMemory(roots, cwd);
+    if (!snapshot.count) return;
+
+    const rec = this.record(sid);
+    const prev = rec.memoryFiles || {};
+    const changed = changedFiles(prev, snapshot.files);
+
+    const writeLog = this.writeLog.get(sid) || new Map();
+    const external = [];
+    for (const item of changed) {
+      const w = writeLog.get(item.rel);
+      const st = statOf(absOf(item.rel, cwd));
+      if (w && st && w.mtime === Math.round(st.mtimeMs) && w.size === st.size) continue;
+      external.push(item);
+    }
+
+    rec.memoryStamp = snapshot.stamp;
+    rec.memoryFiles = snapshot.files;
+    rec.lastTurnEnd = { at: now, files: snapshotHashes(snapshot, cwd) };
+    if (external.length) {
+      rec.pendingExternal = mergeExternal(rec.pendingExternal, external);
+    }
+    saveState(this.state);
+  }
+
   reset() {
     this.wasRunning.clear();
     this.lastRunningAt.clear();
+    this.writeLog.clear();
     this.pending.clear();
     this.lastError = null;
   }
@@ -68,6 +136,7 @@ export class Keeper {
       this.pending.clear();
       this.wasRunning.clear();
       this.lastRunningAt.clear();
+      this.writeLog.clear();
       return;
     }
     this.flushPending(now, agents);
@@ -85,8 +154,10 @@ export class Keeper {
         this.maybeSummary(agent, now);
       }
       if (running) this.lastRunningAt.set(sessionIdOf(agent) || id, now);
-
-      if (!running && was) this.flushOne(agent);
+      if (!running && was) {
+        this.closeTurn(agent, now);
+        this.flushOne(agent);
+      }
     }
   }
 
@@ -162,34 +233,46 @@ export class Keeper {
       return;
     }
 
-    if (!changed) return;
-
-    // 不做时间冷却：只要快照跟上次提醒时不同，就是新改动，照报。
-    // 防刷屏靠两件事：一次提醒合并所有变化、报完立即更新快照。
-    const latest = changedFiles(rec.memoryFiles, snapshot.files);
-    rec.memoryStamp = snapshot.stamp;
-    rec.memoryFiles = snapshot.files;
-    rec.lastMemoryAt = now;
-
-    // 2026-12-13 优化（主人提的「自己刚改完也会报」）：
-    // 变化文件的 mtime 全部不晚于「本会话最后一次 running 的时间」→ 这是本会话
-    // 自己干活时写的（收尾写记忆、改环境事实），静默吸收、只记日志、不打扰；
-    // 只有「本会话空闲期间别处改的」才报 —— 那一刻 mtime 会晚于最后 running 时间。
-    const lastRunning = this.lastRunningAt.get(sid) ?? 0;
-    const allDuringRun = latest.length > 0
-      && latest.every((item) => (item.mtime || 0) <= lastRunning);
-    if (allDuringRun) {
-      rec.silentAt = now;
-      rec.recentSilent = [
-        ...(Array.isArray(rec.recentSilent) ? rec.recentSilent : []).slice(-2),
-        { at: now, files: latest.slice(0, 5).map((item) => path.basename(item.rel)) },
-      ];
-      saveState(this.state);
+    if (!changed) {
+      // 没有新变化，但上一次收工可能攒了「别处改的」还没报
+      if (Array.isArray(rec.pendingExternal) && rec.pendingExternal.length) {
+        const report = mergeExternal([], rec.pendingExternal);
+        rec.pendingExternal = [];
+        saveState(this.state);
+        this.queue(agent, this.memoryNotice(report, snapshot));
+      }
       return;
     }
 
+    // 2026-12-13 完整版：收工快照 + 写账 + 重读兜底。
+    // ① 上一次收工时记下的「别处改的」先并进来；
+    // ② 收工之后（空闲期间）的变化：写账命中 → 自己写的；否则用收工快照的
+    //    hash 重读确认——内容没变（只是时间戳动了）→ 跳过；内容真变了 → 报。
+    const latest = changedFiles(rec.memoryFiles, snapshot.files);
+    const writeLog = this.writeLog.get(sid) || new Map();
+    const report = [];
+    for (const item of Array.isArray(rec.pendingExternal) ? rec.pendingExternal : []) report.push(item);
+    for (const item of latest) {
+      const w = writeLog.get(item.rel);
+      const st = statOf(absOf(item.rel, cwd));
+      if (w && st && w.mtime === Math.round(st.mtimeMs) && w.size === st.size) continue;
+      const prevHash = rec.lastTurnEnd && rec.lastTurnEnd.files && rec.lastTurnEnd.files[item.rel]
+        ? rec.lastTurnEnd.files[item.rel].hash
+        : null;
+      if (prevHash && st && fileHash(absOf(item.rel, cwd)) === prevHash) continue;
+      report.push(item);
+    }
+
+    rec.memoryStamp = snapshot.stamp;
+    rec.memoryFiles = snapshot.files;
+    rec.lastMemoryAt = now;
+    rec.pendingExternal = [];
+    if (!report.length) {
+      saveState(this.state);
+      return;
+    }
     saveState(this.state);
-    this.queue(agent, this.memoryNotice(latest, snapshot));
+    this.queue(agent, this.memoryNotice(mergeExternal([], report), snapshot));
   }
 
   memoryNotice(latest, snapshot) {
@@ -259,14 +342,17 @@ export class Keeper {
     }
 
     const lastAt = rec.lastSummaryAt ?? 0;
-    if (now - lastAt < this.cfg.summaryHours * 3600e3) return;
+    // 2026-12-13：拿「上一轮收工时间」当锚 —— 刚收工不久不催；只有上一轮结束时
+    // 已经超过 summaryHours 没总结，下一次开工才催。
+    const anchor = rec.lastTurnEnd && typeof rec.lastTurnEnd.at === 'number' ? rec.lastTurnEnd.at : now;
+    if (anchor - lastAt < this.cfg.summaryHours * 3600e3) return;
     if (now - (rec.lastSummaryPromptAt ?? 0) < this.cfg.summaryCooldownMin * 60000) return;
 
     rec.lastSummaryPromptAt = now;
-    rec.lastSummaryAt = now;
+    rec.lastSummaryAt = anchor;
     saveState(this.state);
 
-    const hours = lastAt ? Math.round((now - lastAt) / 3600e3) : Math.round(this.cfg.summaryHours);
+    const hours = lastAt ? Math.round((anchor - lastAt) / 3600e3) : Math.round(this.cfg.summaryHours);
     const lines = ['【会话看护】这场会话已经 ' + hours + ' 小时没总结了。'];
     if (this.opsDir(cwdOf(agent))) {
       lines.push(
@@ -401,7 +487,12 @@ function scanMemory(roots, cwd) {
       newestFile = rel;
     }
   }
-  return { stamp: `${count}:${sum}`, count, newest, newestFile, files };
+  const sizes = {};
+  for (const rel of Object.keys(files)) {
+    const st = statOf(absOf(rel, cwd));
+    if (st) sizes[rel] = st.size;
+  }
+  return { stamp: `${count}:${sum}`, count, newest, newestFile, files, sizes };
 }
 
 /** 跟上一次的快照比，返回变动过的文件（按 mtime 降序）。 */
@@ -422,6 +513,51 @@ function changedFiles(prev, next) {
 /* ------------------------------------------------------------------ */
 /* 工具函数                                                            */
 /* ------------------------------------------------------------------ */
+
+/** 绝对路径 / 相对路径统一成绝对路径（相对 agent 的 cwd）。 */
+function absOf(file, cwd) {
+  return path.isAbsolute(file) ? file : path.resolve(cwd || process.cwd(), file);
+}
+
+function statOf(file) {
+  try {
+    return fs.statSync(file);
+  } catch {
+    return null;
+  }
+}
+
+function fileHash(file) {
+  try {
+    return createHash('sha1').update(fs.readFileSync(file)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+/** 收工快照：每份文件的 size + hash，供下一轮「重读确认」用。 */
+function snapshotHashes(snapshot, cwd) {
+  const out = {};
+  for (const rel of Object.keys(snapshot.files)) {
+    out[rel] = {
+      size: snapshot.sizes[rel] ?? 0,
+      hash: fileHash(absOf(rel, cwd)),
+    };
+  }
+  return out;
+}
+
+/** 把「别处改的」按路径去重合并。 */
+function mergeExternal(prev, next) {
+  const map = new Map();
+  for (const item of Array.isArray(prev) ? prev : []) {
+    if (item && item.rel) map.set(item.rel, item);
+  }
+  for (const item of Array.isArray(next) ? next : []) {
+    if (item && item.rel) map.set(item.rel, item);
+  }
+  return [...map.values()];
+}
 
 function createUserMessage(text) {
   return Object.freeze({

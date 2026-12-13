@@ -270,7 +270,7 @@ async function main() {
     check('点名了 MEMORY.md', /MEMORY\.md/.test(textsIn(out)), textsIn(out));
   }
 
-  console.log('\n[看护] 本会话 running 期间改的 → 静默吸收');
+  console.log('\n[看护] 本会话 running 期间自己改的 → 静默吸收');
   {
     skew = 0;
     const { work, memDir, sid } = makeWork({ auditHoursAgo: 1 });
@@ -278,17 +278,60 @@ async function main() {
     const ctx = makeCtx({ list: [agent] });
     const sk = apply(ctx, { ...BASE, notify: true, summaryHours: 9999, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
     sk.tick(); // 首次基线
-    fs.writeFileSync(path.join(memDir, 'MEMORY.md'), '# in-run\n', 'utf8');
+    const file = path.join(memDir, 'MEMORY.md');
+    fs.writeFileSync(file, '# in-run\n', 'utf8');
     const t = new Date(Date.now());
-    fs.utimesSync(path.join(memDir, 'MEMORY.md'), t, t);
-    sk.tick(); // 仍 running，lastRunningAt 更新到 mtime 之后
+    fs.utimesSync(file, t, t);
+    sk.keeper.recordWrite(agent, [file], Date.now()); // 写账：自己写的
+    sk.tick(); // 仍 running
     agent.status = 'idle';
-    sk.tick();
+    sk.tick(); // 收工：写账命中 → 吸收
+    const rec = sk.keeper.state.sessions[sid];
+    check('收工时吸收了自己写的', !Array.isArray(rec?.pendingExternal) || rec.pendingExternal.length === 0, JSON.stringify(rec?.pendingExternal));
     agent.status = 'running';
-    sk.tick(); // 开工：mtime <= lastRunningAt → 吸收
+    sk.tick();
     const out = await postExecute(ctx, agent);
-    check('running 期间的变化不报', !/记忆有更新/.test(textsIn(out)), textsIn(out));
-    check('写进了静默日志', Boolean(sk.keeper.state.sessions[sid]?.silentAt), JSON.stringify(sk.keeper.state.sessions[sid]));
+    check('下一轮开工也不报', !/记忆有更新/.test(textsIn(out)), textsIn(out));
+  }
+
+  console.log('\n[看护] 忙时别处改的 → 收工记下、下一轮开工再报');
+  {
+    skew = 0;
+    const { work, memDir, sid } = makeWork({ auditHoursAgo: 1 });
+    const agent = makeAgent(sid, 'running', { cwd: work });
+    const ctx = makeCtx({ list: [agent] });
+    const sk = apply(ctx, { ...BASE, notify: true, summaryHours: 9999, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
+    sk.tick(); // 基线
+    fs.writeFileSync(path.join(memDir, 'MEMORY.md'), '# external-during-run\n', 'utf8');
+    const t = new Date(Date.now());
+    fs.utimesSync(path.join(memDir, 'MEMORY.md'), t, t); // 没有写账
+    agent.status = 'idle';
+    sk.tick(); // 收工：不是自己写的 → pendingExternal
+    const rec = sk.keeper.state.sessions[sid];
+    check('收工记下了', Array.isArray(rec?.pendingExternal) && rec.pendingExternal.length > 0, JSON.stringify(rec?.pendingExternal));
+    agent.status = 'running';
+    sk.tick();
+    const out = await postExecute(ctx, agent);
+    check('下一轮开工报出来', /记忆有更新/.test(textsIn(out)), textsIn(out));
+  }
+
+  console.log('\n[看护] 空闲期间只是时间戳被碰、内容没变 → 不报');
+  {
+    skew = 0;
+    const { work, memDir, sid } = makeWork({ auditHoursAgo: 1 });
+    const agent = makeAgent(sid, 'running', { cwd: work });
+    const ctx = makeCtx({ list: [agent] });
+    const sk = apply(ctx, { ...BASE, notify: true, summaryHours: 9999, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
+    sk.tick(); // 基线
+    agent.status = 'idle';
+    sk.tick(); // 收工，拍 hash
+    skew += 5000;
+    const t = new Date(Date.now());
+    fs.utimesSync(path.join(memDir, 'MEMORY.md'), t, t); // 只碰时间，内容不变
+    agent.status = 'running';
+    sk.tick();
+    const out = await postExecute(ctx, agent);
+    check('内容没变，不报', !/记忆有更新/.test(textsIn(out)), textsIn(out));
   }
 
   console.log('\n[看护] 会话空闲期间别处改的 → 照报');
@@ -383,6 +426,21 @@ async function main() {
     sk.keeper.state = { sessions: { [sid]: { lastSummaryAt: Date.now() - 3600e3, lastSummaryPromptAt: 0 } } };
     sk.tick();
     check('刚总结过不催', sk.keeper.pending.size === 0, JSON.stringify([...sk.keeper.pending]));
+  }
+  {
+    skew = 0;
+    const { work, sid } = makeWork({ auditHoursAgo: 1 });
+    const agent = makeAgent(sid, 'running', { cwd: work });
+    const ctx = makeCtx({ list: [agent] });
+    const sk = apply(ctx, { ...BASE, notify: true, summaryHours: 12, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
+    // 距上次总结 13 小时（旧逻辑会催），但上一轮 2 小时前刚收工 → 锚点只过了 11 小时，不催
+    sk.keeper.state = { sessions: { [sid]: {
+      lastSummaryAt: Date.now() - 13 * 3600e3,
+      lastTurnEnd: { at: Date.now() - 2 * 3600e3, files: {} },
+      lastSummaryPromptAt: 0,
+    } } };
+    sk.tick();
+    check('上一轮刚收工不催', sk.keeper.pending.size === 0, JSON.stringify([...sk.keeper.pending]));
   }
 
   console.log('\n[看护] 子 agent 跳过 / wake=false 用 inject / 无记忆目录不炸');
