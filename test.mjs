@@ -408,6 +408,21 @@ async function main() {
     check('唤醒也照常触发', agent.fired.length >= 1, JSON.stringify(agent.fired.map((x) => x.how)));
   }
 
+  console.log('\n[工具] auto_wake_set 同步两实例并落盘');
+  {
+    const ctx = makeCtx({ list: [] });
+    const sk = apply(ctx, { ...BASE });
+    const tool = ctx.toolDefs.find((t) => t.name === 'auto_wake_set');
+    const result = await tool.execute({ enabled: true }, { agent: { id: 's-tool' } });
+    check('工具返回成功', result.ok === true, JSON.stringify(result));
+    check('proactive 收到', sk.proactive.cfg.sessions['s-tool'] === true);
+    check('keeper.cfg 同步', sk.keeper.cfg.sessions['s-tool'] === true);
+    check('snapshot 里能看到', sk.snapshot().sessions['s-tool'] === true);
+    const file = path.join(process.env.DSH_HOME, 'dsh-session-keeper.json');
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    check('已落盘', saved.sessions['s-tool'] === true, JSON.stringify(saved.sessions));
+  }
+
   try {
     fs.rmSync(tmp, { recursive: true, force: true });
   } catch {}

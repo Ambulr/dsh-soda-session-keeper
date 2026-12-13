@@ -64,7 +64,7 @@ export function apply(ctx, config) {
   const cfg = normalize({ ...DEFAULTS, ...patchConfig, ...readConfigFile() });
   const keeper = new SessionKeeper(ctx, cfg, patchConfig);
   ctx.effect(() => keeper.start());
-  ctx.tools.register(makeAutoWakeTool(keeper.proactive));
+  ctx.tools.register(makeAutoWakeTool(keeper));
 
   // 提醒优先挂到「工具结果」后面（和 todo-nag 同一套 tools/post-execute 机制）：
   // 模型下一次工具调用返回时，就在结果里看到提醒，不用等这一轮跑完。
@@ -453,7 +453,7 @@ function readJson(req) {
 /* 不暴露任意 sessionId —— 只认 exec.agent 自己的 id，改不到别人的会话。     */
 /* ------------------------------------------------------------------ */
 
-function makeAutoWakeTool(proactive) {
+function makeAutoWakeTool(keeper) {
   return {
     name: 'auto_wake_set',
     description:
@@ -487,7 +487,9 @@ function makeAutoWakeTool(proactive) {
       const enabled = args?.enabled === true;
       const sessionId = agentIdOf(exec?.agent);
       if (!sessionId) return { ok: false, sessionId: '', enabled: false };
-      proactive.setSession(sessionId, enabled);
+      // 走 SessionKeeper.setSession：同步 proactive / keeper 两份 cfg 并落盘，
+      // 否则工具开关只改到唤醒实例，设置页读到的还是旧值、重启后丢失。
+      keeper.setSession(sessionId, enabled);
       return { ok: true, sessionId, enabled };
     },
   };
