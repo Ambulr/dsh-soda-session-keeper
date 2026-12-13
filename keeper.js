@@ -23,6 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
+import { isSubagent } from './proactive.js';
 
 const STATE_FILE_NAME = 'dsh-session-keeper-state.json';
 
@@ -209,7 +210,7 @@ export class Keeper {
 
   /* ---------------- A. 记忆监护 ---------------- */
 
-  checkMemory(agent, now) {
+  checkMemory(agent, now, deliver = 'queue') {
     const sid = sessionIdOf(agent);
     if (!sid) return;
     const cwd = cwdOf(agent);
@@ -221,6 +222,11 @@ export class Keeper {
     // 有基线才算「老会话」；旧状态里只有 memoryStamp 没有 files 的，补一次基线、不误报全量
     const first = !rec.memoryStamp || !rec.memoryFiles;
     const changed = !first && rec.memoryStamp !== snapshot.stamp;
+    const send = (text) => {
+      if (!text) return;
+      if (deliver === 'inject') this.injectNow(agent, text);
+      else this.queue(agent, text);
+    };
 
     if (first) {
       rec.memoryStamp = snapshot.stamp;
@@ -229,7 +235,7 @@ export class Keeper {
       saveState(this.state);
       // 首次开工：不报文件数，报「开场自查卡」——体检 / 市场关注，都新鲜就闭嘴
       const card = this.bootCard(cwd, now);
-      if (card) this.queue(agent, card);
+      if (card) send(card);
       return;
     }
 
@@ -239,7 +245,7 @@ export class Keeper {
         const report = mergeExternal([], rec.pendingExternal);
         rec.pendingExternal = [];
         saveState(this.state);
-        this.queue(agent, this.memoryNotice(report, snapshot));
+        send(this.memoryNotice(report, snapshot));
       }
       return;
     }
@@ -272,7 +278,30 @@ export class Keeper {
       return;
     }
     saveState(this.state);
-    this.queue(agent, this.memoryNotice(mergeExternal([], report), snapshot));
+    send(this.memoryNotice(mergeExternal([], report), snapshot));
+  }
+
+  /**
+   * 用户发消息、回合开始（turn/start）：立刻查一遍记忆，结果直接注入到
+   * 这一轮的第一步 —— 模型开口前就能看到，不用等工具结果。
+   */
+  onTurnStart(agent, now) {
+    if (!this.cfg.notify) return;
+    if (!agent || isSubagent(agent)) return;
+    this.checkMemory(agent, now, 'inject');
+  }
+
+  /** 直接塞进模型下一步的上下文（不唤醒、不排队）；拿不到 inject 就退回 pending。 */
+  injectNow(agent, text) {
+    const message = createUserMessage(text);
+    try {
+      if (agent && typeof agent.inject === 'function') {
+        agent.inject(message);
+        return true;
+      }
+    } catch {}
+    this.queue(agent, text);
+    return false;
   }
 
   memoryNotice(latest, snapshot) {

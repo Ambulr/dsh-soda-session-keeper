@@ -13,6 +13,7 @@ One DeepSeek Harness plugin for two jobs:
 - **Behaviour mode**: `talk` outputs text only; `act` allows reading files, running commands and modifying content.
 - **Session watching (separate master switch, off by default)**:
   - when memory files change, name the files that changed;
+  - the check runs at turn start: the notice is injected into the first step of the new turn, so the model sees it before it speaks, without waiting for a tool call;
   - changes are attributed: the session's own writes (tracked from the write tools) are absorbed at turn end; changes made elsewhere are recorded and reported at the next turn start; timestamp-only touches are skipped after re-reading the file;
   - on a session's first start, report only overdue items — audit and market follow-ups; stay quiet when both are fresh;
   - when a session has real conversation and has gone past the summary threshold, nudge it to write a summary.

@@ -354,6 +354,28 @@ async function main() {
     check('空闲期间的变化照报', /记忆有更新/.test(textsIn(out)), textsIn(out));
   }
 
+  console.log('\n[看护] 发消息那一刻就注入提醒（turn/start）');
+  {
+    skew = 0;
+    const { work, memDir, sid } = makeWork({ auditHoursAgo: 1 });
+    const agent = makeAgent(sid, 'idle', { cwd: work });
+    const ctx = makeCtx({ list: [agent] });
+    const sk = apply(ctx, { ...BASE, notify: true, summaryHours: 9999, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
+    // 先有基线：上一轮跑过
+    agent.status = 'running';
+    sk.tick();
+    agent.status = 'idle';
+    sk.tick();
+    // 空闲期间别处改了内容
+    fs.writeFileSync(path.join(memDir, 'MEMORY.md'), '# before-turn\n', 'utf8');
+    const t = new Date(Date.now());
+    fs.utimesSync(path.join(memDir, 'MEMORY.md'), t, t);
+    // 用户发消息 → turn/start
+    for (const handler of ctx.listeners['session/event'] ?? []) handler(agent.session, { type: 'turn/start' });
+    check('开局直接 inject 了提醒', agent.fired.some((x) => x.how === 'inject' && /记忆有更新/.test(x.text)), JSON.stringify(agent.fired));
+    check('没有走 pending', sk.keeper.pending.size === 0, JSON.stringify([...sk.keeper.pending]));
+  }
+
   console.log('\n[看护] 未读快照：pending 时亮，取走后灭');
   {
     skew = 0;

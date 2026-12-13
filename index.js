@@ -91,6 +91,23 @@ export function apply(ctx, config) {
     });
   }
 
+  // 用户发消息、回合开始的那一刻：立刻查记忆，直接注入到这一轮的第一步。
+  // 这是「开工开头就能看到」——不用等下一个工具结果，也不靠轮询撞运气。
+  if (typeof ctx.on === 'function') {
+    ctx.on('session/event', (session, event) => {
+      try {
+        if (!event || event.type !== 'turn/start') return;
+        const sid = typeof session?.id === 'string' ? session.id : '';
+        if (!sid) return;
+        const agent = keeper.liveAgents().find((item) => item?.session?.id === sid) || null;
+        if (!agent) return;
+        keeper.keeper.onTurnStart(agent, Date.now());
+      } catch (error) {
+        keeper.keeper.lastError = String(error?.message || error);
+      }
+    });
+  }
+
   return keeper;
 }
 
