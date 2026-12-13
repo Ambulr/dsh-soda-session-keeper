@@ -26,6 +26,15 @@ import { createHash } from 'node:crypto';
 import { isSubagent } from './proactive.js';
 
 const STATE_FILE_NAME = 'dsh-session-keeper-state.json';
+const NOTICE_LOG_NAME = 'dsh-session-keeper-notices.jsonl';
+const NOTICE_LOG_MAX = 2 * 1024 * 1024;
+
+/** 提醒日志：一行一条 JSONL，攒基数用。路径跟状态文件同一个 .dsh。 */
+function noticeLogFile() {
+  const override = process.env.DSH_SESSION_KEEPER_LOG;
+  if (typeof override === 'string' && override.trim()) return override.trim();
+  return path.join(os.homedir(), '.dsh', NOTICE_LOG_NAME);
+}
 
 function stateFile() {
   // 显式覆盖给自测用，别让测试写真实的家目录
@@ -222,8 +231,15 @@ export class Keeper {
     // 有基线才算「老会话」；旧状态里只有 memoryStamp 没有 files 的，补一次基线、不误报全量
     const first = !rec.memoryStamp || !rec.memoryFiles;
     const changed = !first && rec.memoryStamp !== snapshot.stamp;
-    const send = (text) => {
+    const send = (text, meta) => {
       if (!text) return;
+      this.logNotice({
+        sessionId: sid,
+        kind: (meta && meta.kind) || 'memory',
+        source: (meta && meta.source) || 'changed',
+        deliver: deliver === 'inject' ? 'inject' : 'queue',
+        files: (meta && meta.files) || [],
+      });
       if (deliver === 'inject') this.injectNow(agent, text);
       else this.queue(agent, text);
     };
@@ -235,7 +251,7 @@ export class Keeper {
       saveState(this.state);
       // 首次开工：不报文件数，报「开场自查卡」——体检 / 市场关注，都新鲜就闭嘴
       const card = this.bootCard(cwd, now);
-      if (card) send(card);
+      if (card) send(card, { kind: 'boot', source: 'boot' });
       return;
     }
 
@@ -245,7 +261,11 @@ export class Keeper {
         const report = mergeExternal([], rec.pendingExternal);
         rec.pendingExternal = [];
         saveState(this.state);
-        send(this.memoryNotice(report, snapshot));
+        send(this.memoryNotice(report, snapshot), {
+          kind: 'memory',
+          source: 'pendingExternal',
+          files: report.map((item) => item.rel),
+        });
       }
       return;
     }
@@ -278,7 +298,12 @@ export class Keeper {
       return;
     }
     saveState(this.state);
-    send(this.memoryNotice(mergeExternal([], report), snapshot));
+    const merged = mergeExternal([], report);
+    send(this.memoryNotice(merged, snapshot), {
+      kind: 'memory',
+      source: 'changed',
+      files: merged.map((item) => item.rel),
+    });
   }
 
   /**
@@ -302,6 +327,31 @@ export class Keeper {
     } catch {}
     this.queue(agent, text);
     return false;
+  }
+
+  /**
+   * 提醒日志：每发一条看护提醒记一行（JSONL），攒基数用。
+   * 只记事实（时间 / 会话 / 类型 / 来源 / 文件 / 投递方式），不判断对错；
+   * 超过 2 MB 自动轮转成 `.1`，不会无限长。
+   */
+  logNotice(meta) {
+    try {
+      const file = noticeLogFile();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      try {
+        const st = fs.statSync(file);
+        if (st.size > NOTICE_LOG_MAX) fs.renameSync(file, file + '.1');
+      } catch {}
+      const line = JSON.stringify({
+        at: new Date().toISOString(),
+        kind: meta.kind || 'memory',
+        source: meta.source || '',
+        deliver: meta.deliver || 'queue',
+        sessionId: meta.sessionId || null,
+        files: Array.isArray(meta.files) ? meta.files.slice(0, 20) : [],
+      });
+      fs.appendFileSync(file, line + '\n', 'utf8');
+    } catch {}
   }
 
   memoryNotice(latest, snapshot) {
@@ -394,6 +444,7 @@ export class Keeper {
     } else {
       lines.push('有空跑一次会话总结命名，把结论记下来，别让这段对话白白过去。');
     }
+    this.logNotice({ kind: 'summary', source: 'turn-start', deliver: 'queue', sessionId: sid, files: [] });
     this.queue(agent, lines.join('\n'));
   }
 

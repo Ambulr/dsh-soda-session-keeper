@@ -14,6 +14,7 @@ One DeepSeek Harness plugin for two jobs:
 - **Session watching (separate master switch, off by default)**:
   - when memory files change, name the files that changed;
   - the check runs at turn start: the notice is injected into the first step of the new turn, so the model sees it before it speaks, without waiting for a tool call;
+  - reminder log: every notice is appended as one JSONL line (time / kind / source / files / delivery) for later tuning; `~/.dsh/dsh-session-keeper-notices.jsonl`, rotated at 2 MB;
   - changes are attributed: the session's own writes (tracked from the write tools) are absorbed at turn end; changes made elsewhere are recorded and reported at the next turn start; timestamp-only touches are skipped after re-reading the file;
   - on a session's first start, report only overdue items — audit and market follow-ups; stay quiet when both are fresh;
   - when a session has real conversation and has gone past the summary threshold, nudge it to write a summary.
@@ -72,7 +73,7 @@ The config file is `~/.dsh/dsh-session-keeper.json` (or `DSH_HOME` when set). Va
 node test.mjs
 ```
 
-Drives the real `SessionKeeper` with a fake `ctx` and fake agents. 49 checks cover config defaults; wake toggle, interval, idle threshold, daily cap, subagent skip, manual trigger and mode; reminder delivery, boot check, memory file naming, no duplicate notices, immediate flush at turn end, TTL fallback, summary nudges, turn threshold, `wake=false` and a missing memory directory; the unread snapshot; routes and tools; one tick driving both halves; and `auto_wake_set` syncing both config copies and persisting.
+Drives the real `SessionKeeper` with a fake `ctx` and fake agents. 62 checks cover config defaults; wake toggle, interval, idle threshold, daily cap, subagent skip, manual trigger and mode; reminder delivery, boot check, memory file naming, self-write absorption, external changes during a turn, timestamp-only touches, turn-start injection and the reminder log; the unread snapshot; routes and tools; one tick driving both halves; and `auto_wake_set` syncing both config copies and persisting.
 
 ## Known limits
 

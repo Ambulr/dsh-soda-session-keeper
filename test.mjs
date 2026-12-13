@@ -376,6 +376,26 @@ async function main() {
     check('没有走 pending', sk.keeper.pending.size === 0, JSON.stringify([...sk.keeper.pending]));
   }
 
+  console.log('\n[看护] 每条提醒写一行日志（攒基数）');
+  {
+    skew = 0;
+    const { work, sid } = makeWork({ auditHoursAgo: 30 });
+    const agent = makeAgent(sid, 'running', { cwd: work });
+    const ctx = makeCtx({ list: [agent] });
+    const logFile = path.join(tmp, 'notices.jsonl');
+    process.env.DSH_SESSION_KEEPER_LOG = logFile;
+    const sk = apply(ctx, { ...BASE, notify: true, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
+    sk.tick();
+    const out = await postExecute(ctx, agent);
+    check('提醒照常', /体检/.test(textsIn(out)), textsIn(out));
+    const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n');
+    check('日志有一行', lines.length >= 1, String(lines.length));
+    const rec = JSON.parse(lines[lines.length - 1]);
+    check('记了 kind=boot', rec.kind === 'boot', rec.kind);
+    check('记了文件列表字段', Array.isArray(rec.files), typeof rec.files);
+    delete process.env.DSH_SESSION_KEEPER_LOG;
+  }
+
   console.log('\n[看护] 未读快照：pending 时亮，取走后灭');
   {
     skew = 0;

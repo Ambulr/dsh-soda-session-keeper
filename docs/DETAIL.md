@@ -43,6 +43,7 @@ DSH 的 `Agent` 接口提供 `followup()`：排队一条下一轮消息并唤醒
     - 否则 → 别处改的，记进 `pendingExternal`，下一轮开工报；
     - 收工后（空闲期间）变化的文件：写账命中 → 自己写的；否则用快照 hash 重读确认——内容没变（只是时间戳被碰）→ 跳过，内容真变了 → 报。
   - 12 小时总结用「上一轮收工时间」当锚：刚收工不久不催，上一轮结束时已经超过阈值才催。
+  - **提醒日志**：每发一条提醒追加一行 JSONL 到 `~/.dsh/dsh-session-keeper-notices.jsonl`（`DSH_SESSION_KEEPER_LOG` 可覆盖，测试用），字段 `at / kind / source / deliver / sessionId / files`；只记事实、不判断对错，超 2 MB 轮转成 `.1`。攒够基数后按 kind / source 统计，再决定调哪条规则。
   - 代价：命令里顺手写文件（走 pwsh / 脚本）写账认不出，只能靠快照 hash 判断；如果这时内容确实变了 → 会报，属于「无法证实」的保守选择。
 - **开场自查卡**：距上次体检超 `auditHours` 才提体检；市场关注超 `marketHours` 才提。都新鲜就闭嘴。
 - **总结催促**：距上次总结超 `summaryHours`、有对话、且过了 `summaryCooldownMin` 才催。配了 `opsDir` 才给现成命令，否则只给通用提示。
