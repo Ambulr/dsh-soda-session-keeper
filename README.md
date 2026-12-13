@@ -13,6 +13,7 @@ One DeepSeek Harness plugin for two jobs:
 - **Behaviour mode**: `talk` outputs text only; `act` allows reading files, running commands and modifying content.
 - **Session watching (separate master switch, off by default)**:
   - when memory files change, name the files that changed;
+  - changes made by this session while it is running are absorbed silently (logged, no notice); only changes made elsewhere while the session is idle are reported;
   - on a session's first start, report only overdue items — audit and market follow-ups; stay quiet when both are fresh;
   - when a session has real conversation and has gone past the summary threshold, nudge it to write a summary.
 - **Unread reminders**: while a reminder is still waiting to be picked up, the session row shows a hollow ring (a filled dot means wake is on).
@@ -70,7 +71,7 @@ The config file is `~/.dsh/dsh-session-keeper.json` (or `DSH_HOME` when set). Va
 node test.mjs
 ```
 
-Drives the real `SessionKeeper` with a fake `ctx` and fake agents. 44 checks cover config defaults; wake toggle, interval, idle threshold, daily cap, subagent skip, manual trigger and mode; reminder delivery, boot check, memory file naming, no duplicate notices, immediate flush at turn end, TTL fallback, summary nudges, turn threshold, `wake=false` and a missing memory directory; the unread snapshot; routes and tools; and one tick driving both halves.
+Drives the real `SessionKeeper` with a fake `ctx` and fake agents. 49 checks cover config defaults; wake toggle, interval, idle threshold, daily cap, subagent skip, manual trigger and mode; reminder delivery, boot check, memory file naming, no duplicate notices, immediate flush at turn end, TTL fallback, summary nudges, turn threshold, `wake=false` and a missing memory directory; the unread snapshot; routes and tools; one tick driving both halves; and `auto_wake_set` syncing both config copies and persisting.
 
 ## Known limits
 

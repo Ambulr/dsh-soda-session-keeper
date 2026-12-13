@@ -1,8 +1,8 @@
 {
   "name": "dsh-soda-session-keeper",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "type": "module",
-  "description": "DSH 会话看护：空闲唤醒 + 开工记忆提醒 + 开场自查 + 超时催总结，一个插件一套轮询。",
+  "description": "Session keeper for DeepSeek Harness: per-session idle auto-wake plus memory-change notices, a boot self-check and summary nudges.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

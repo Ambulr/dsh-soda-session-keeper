@@ -41,6 +41,8 @@ export class Keeper {
     this.state = readState();
     /** agentId -> 上一轮是不是在干活 */
     this.wasRunning = new Map();
+    /** sessionId -> 本会话最近一次处于 running 的时间（用来识别「自己刚改的」） */
+    this.lastRunningAt = new Map();
     /** agentId -> { text, at } —— 等下一次工具结果附带的提醒 */
     this.pending = new Map();
     this.lastError = null;
@@ -52,6 +54,7 @@ export class Keeper {
 
   reset() {
     this.wasRunning.clear();
+    this.lastRunningAt.clear();
     this.pending.clear();
     this.lastError = null;
   }
@@ -64,6 +67,7 @@ export class Keeper {
     if (!this.cfg.notify) {
       this.pending.clear();
       this.wasRunning.clear();
+      this.lastRunningAt.clear();
       return;
     }
     this.flushPending(now, agents);
@@ -74,10 +78,13 @@ export class Keeper {
       const was = this.wasRunning.get(id) ?? false;
       this.wasRunning.set(id, running);
 
+      // 先判记忆（用「上一次 running」的时间做基准），再刷新 lastRunningAt。
+      // 顺序反了会把本次 now 写进去，让「空闲期间的变化」被误判成「自己刚改的」。
       if (running && !was) {
         this.checkMemory(agent, now);
         this.maybeSummary(agent, now);
       }
+      if (running) this.lastRunningAt.set(sessionIdOf(agent) || id, now);
 
       if (!running && was) this.flushOne(agent);
     }
@@ -163,6 +170,24 @@ export class Keeper {
     rec.memoryStamp = snapshot.stamp;
     rec.memoryFiles = snapshot.files;
     rec.lastMemoryAt = now;
+
+    // 2026-12-13 优化（主人提的「自己刚改完也会报」）：
+    // 变化文件的 mtime 全部不晚于「本会话最后一次 running 的时间」→ 这是本会话
+    // 自己干活时写的（收尾写记忆、改环境事实），静默吸收、只记日志、不打扰；
+    // 只有「本会话空闲期间别处改的」才报 —— 那一刻 mtime 会晚于最后 running 时间。
+    const lastRunning = this.lastRunningAt.get(sid) ?? 0;
+    const allDuringRun = latest.length > 0
+      && latest.every((item) => (item.mtime || 0) <= lastRunning);
+    if (allDuringRun) {
+      rec.silentAt = now;
+      rec.recentSilent = [
+        ...(Array.isArray(rec.recentSilent) ? rec.recentSilent : []).slice(-2),
+        { at: now, files: latest.slice(0, 5).map((item) => path.basename(item.rel)) },
+      ];
+      saveState(this.state);
+      return;
+    }
+
     saveState(this.state);
     this.queue(agent, this.memoryNotice(latest, snapshot));
   }

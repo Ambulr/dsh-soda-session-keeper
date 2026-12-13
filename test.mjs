@@ -270,6 +270,47 @@ async function main() {
     check('点名了 MEMORY.md', /MEMORY\.md/.test(textsIn(out)), textsIn(out));
   }
 
+  console.log('\n[看护] 本会话 running 期间改的 → 静默吸收');
+  {
+    skew = 0;
+    const { work, memDir, sid } = makeWork({ auditHoursAgo: 1 });
+    const agent = makeAgent(sid, 'running', { cwd: work });
+    const ctx = makeCtx({ list: [agent] });
+    const sk = apply(ctx, { ...BASE, notify: true, summaryHours: 9999, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
+    sk.tick(); // 首次基线
+    fs.writeFileSync(path.join(memDir, 'MEMORY.md'), '# in-run\n', 'utf8');
+    const t = new Date(Date.now());
+    fs.utimesSync(path.join(memDir, 'MEMORY.md'), t, t);
+    sk.tick(); // 仍 running，lastRunningAt 更新到 mtime 之后
+    agent.status = 'idle';
+    sk.tick();
+    agent.status = 'running';
+    sk.tick(); // 开工：mtime <= lastRunningAt → 吸收
+    const out = await postExecute(ctx, agent);
+    check('running 期间的变化不报', !/记忆有更新/.test(textsIn(out)), textsIn(out));
+    check('写进了静默日志', Boolean(sk.keeper.state.sessions[sid]?.silentAt), JSON.stringify(sk.keeper.state.sessions[sid]));
+  }
+
+  console.log('\n[看护] 会话空闲期间别处改的 → 照报');
+  {
+    skew = 0;
+    const { work, memDir, sid } = makeWork({ auditHoursAgo: 1 });
+    const agent = makeAgent(sid, 'running', { cwd: work });
+    const ctx = makeCtx({ list: [agent] });
+    const sk = apply(ctx, { ...BASE, notify: true, summaryHours: 9999, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
+    sk.tick(); // 基线
+    agent.status = 'idle';
+    sk.tick();
+    skew += 5000; // 空闲期间过了 5 秒
+    fs.writeFileSync(path.join(memDir, 'MEMORY.md'), '# elsewhere\n', 'utf8');
+    const t = new Date(Date.now());
+    fs.utimesSync(path.join(memDir, 'MEMORY.md'), t, t);
+    agent.status = 'running';
+    sk.tick();
+    const out = await postExecute(ctx, agent);
+    check('空闲期间的变化照报', /记忆有更新/.test(textsIn(out)), textsIn(out));
+  }
+
   console.log('\n[看护] 未读快照：pending 时亮，取走后灭');
   {
     skew = 0;
