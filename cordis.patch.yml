@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-session-keeper
+      name: 'dsh-soda-session-keeper'
+      config:
+        enabled: true
+        notify: false

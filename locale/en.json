@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session Keeper",
+    "description": "One plugin for two jobs: wake an idle session once and let the model decide whether to speak or keep working, and keep watch when the session starts working — memory change notices, a boot self-check, and summaries when a session has gone too long without one. Wake is per-session; watching has its own master switch.",
+    "detail": "docs/DETAIL.md"
+  }
+}

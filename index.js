@@ -1,0 +1,494 @@
+/**
+ * dsh-session-keeper — 会话看护（Host 半）
+ *
+ * 一个插件，两件事：
+ *   唤醒 —— 会话开着且空闲够久时，用 agent.followup() 唤醒一次；
+ *   看护 —— 开工时查记忆有没有变、开场自查、超时催总结；
+ *          有未读提醒时，会话栏行尾亮一个空心环。
+ *
+ * 两者共用一个轮询循环（原来两个插件各跑一个 setInterval）。顺序：
+ *   1. 看护先跑（状态转移：idle→running 查记忆；running→idle 立即发提醒）；
+ *   2. 唤醒判定最后跑（唤醒造成的 idle→running 留到下一轮再查记忆）。
+ *
+ * 数据：
+ *   配置 ~/.dsh/dsh-session-keeper.json（设置页保存的值覆盖 cordis 基线）
+ *   状态 ~/.dsh/dsh-session-keeper-state.json（记忆快照 / 上次总结时间）
+ *   路由 /dsh-session-keeper/state|config
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Proactive, agentIdOf, isSubagent } from './proactive.js';
+import { Keeper } from './keeper.js';
+
+const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+const CONFIG_FILE = path.join(DSH_HOME, 'dsh-session-keeper.json');
+const ROUTE_BASE = '/dsh-session-keeper';
+
+export const name = 'dsh-session-keeper';
+// webServer/connection 用来挂状态与设置路由；没有它们的 profile 里插件仍能巡视，只是没有界面。
+export const inject = ['agents', 'webServer', 'connection', 'tools'];
+
+export const DEFAULTS = {
+  mode: 'act',
+  intervalMin: 30,
+  idleMin: 10,
+  maxPerDay: 8,
+  tickSec: 20,
+  /**
+   * sessionId -> true。只记「开着的」那些。
+   * 没有全局总闸：插件装不装由 DSH 插件管理器决定，装上了就按会话走；
+   * 新会话一律默认关闭，要在工具行按钮或设置页里手动开。
+   */
+  sessions: {},
+  /** 看护总开关（记忆提醒 / 开场自查 / 催总结）。默认关，避免升级后突然多出提醒。 */
+  notify: false,
+  summaryHours: 12,
+  summaryCooldownMin: 60,
+  minUserMessages: 2,
+  auditHours: 24,
+  marketHours: 6,
+  /** 记忆监控路径；空 = 自动用 <cwd>/记忆 + <cwd>/AGENTS.md */
+  memoryPaths: [],
+  /** dsh-restore 目录；空 = 自查卡跳过、总结命令只给通用提示 */
+  opsDir: '',
+  /** 提醒挂到工具结果后等多久还没被取走，就直接 followup 兜底（秒） */
+  pendingTtlSec: 30,
+  /** true = followup 唤醒；false = inject 只塞上下文 */
+  wake: true,
+};
+
+export function apply(ctx, config) {
+  const patchConfig = config && typeof config === 'object' ? config : {};
+  // 设置页写的那份优先于 patch；patch 优先于内置默认值。
+  const cfg = normalize({ ...DEFAULTS, ...patchConfig, ...readConfigFile() });
+  const keeper = new SessionKeeper(ctx, cfg, patchConfig);
+  ctx.effect(() => keeper.start());
+  ctx.tools.register(makeAutoWakeTool(keeper.proactive));
+
+  // 提醒优先挂到「工具结果」后面（和 todo-nag 同一套 tools/post-execute 机制）：
+  // 模型下一次工具调用返回时，就在结果里看到提醒，不用等这一轮跑完。
+  if (typeof ctx.on === 'function') {
+    ctx.on('tools/post-execute', async (exec, _result, next) => {
+      const downstream = await next();
+      try {
+        const agent = exec?.agent;
+        if (!agent || isSubagent(agent)) return downstream;
+        const message = keeper.keeper.takePending(agent);
+        if (!message) return downstream;
+        const additionalContexts = [message, ...(downstream?.additionalContexts ?? [])];
+        if (downstream?.kind === 'block') {
+          return { kind: 'block', feedback: downstream.feedback, additionalContexts };
+        }
+        return { ...downstream, additionalContexts };
+      } catch (error) {
+        keeper.keeper.lastError = String(error?.message || error);
+        return downstream;
+      }
+    });
+  }
+
+  return keeper;
+}
+
+export function normalize(config) {
+  const raw = { ...DEFAULTS, ...(config && typeof config === 'object' ? config : {}) };
+  const num = (value, fallback, min) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= min ? n : fallback;
+  };
+  const paths = Array.isArray(raw.memoryPaths)
+    ? raw.memoryPaths.filter((p) => typeof p === 'string' && p.trim())
+    : [];
+  return {
+    mode: raw.mode === 'talk' ? 'talk' : 'act',
+    intervalMin: Math.max(1, Math.trunc(num(raw.intervalMin, DEFAULTS.intervalMin, 1))),
+    idleMin: Math.max(1, Math.trunc(num(raw.idleMin, DEFAULTS.idleMin, 1))),
+    maxPerDay: Math.max(1, Math.trunc(num(raw.maxPerDay, DEFAULTS.maxPerDay, 1))),
+    tickSec: Math.max(5, Math.trunc(num(raw.tickSec, DEFAULTS.tickSec, 5))),
+    sessions: normalizeSessions(raw.sessions),
+    notify: raw.notify === true,
+    summaryHours: Math.max(1, Math.trunc(num(raw.summaryHours, DEFAULTS.summaryHours, 1))),
+    summaryCooldownMin: Math.max(5, Math.trunc(num(raw.summaryCooldownMin, DEFAULTS.summaryCooldownMin, 5))),
+    minUserMessages: Math.max(1, Math.trunc(num(raw.minUserMessages, DEFAULTS.minUserMessages, 1))),
+    auditHours: Math.max(1, Math.trunc(num(raw.auditHours, DEFAULTS.auditHours, 1))),
+    marketHours: Math.max(1, Math.trunc(num(raw.marketHours, DEFAULTS.marketHours, 1))),
+    memoryPaths: paths,
+    opsDir: typeof raw.opsDir === 'string' ? raw.opsDir.trim() : '',
+    pendingTtlSec: Math.max(5, Math.trunc(num(raw.pendingTtlSec, DEFAULTS.pendingTtlSec, 5))),
+    wake: raw.wake !== false,
+  };
+}
+
+/** 只留 true 的那些；字符串、数字、对象一律丢掉，免得旧配置把你带沟里。 */
+function normalizeSessions(value) {
+  const out = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+  for (const [key, flag] of Object.entries(value)) {
+    if (typeof key !== 'string' || !key) continue;
+    if (flag === true) out[key] = true;
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* 编排                                                                */
+/* ------------------------------------------------------------------ */
+
+export class SessionKeeper {
+  constructor(ctx, cfg, patchConfig = {}) {
+    this.ctx = ctx;
+    this.cfg = cfg;
+    this.patchConfig = patchConfig;
+    this.proactive = new Proactive(ctx, cfg);
+    this.keeper = new Keeper(ctx, cfg);
+    this.timer = null;
+    this.lastError = null;
+  }
+
+  start() {
+    this.startTimer();
+    const disposeRoutes = this.registerRoutes();
+    return () => {
+      try {
+        clearInterval(this.timer);
+      } catch {}
+      this.timer = null;
+      try {
+        disposeRoutes();
+      } catch {}
+      this.proactive.stop();
+      this.keeper.reset();
+    };
+  }
+
+  startTimer() {
+    if (this.timer) {
+      try {
+        clearInterval(this.timer);
+      } catch {}
+    }
+    this.timer = setInterval(() => {
+      try {
+        this.tick();
+      } catch (error) {
+        this.lastError = String(error?.message || error);
+        try {
+          this.ctx?.logger?.warn?.('[session-keeper] 巡视出错：' + this.lastError);
+        } catch {}
+      }
+    }, this.cfg.tickSec * 1000);
+    this.timer.unref?.();
+  }
+
+  /** 一个 tick 同时驱动看护与唤醒。测试可以直接传 agents/now。 */
+  tick(agents, now) {
+    now = now ?? Date.now();
+    agents = agents ?? this.liveAgents();
+    this.keeper.track(agents, now);
+    this.proactive.tick(agents, now);
+  }
+
+  liveAgents() {
+    let list = [];
+    try {
+      const service = this.service('agents');
+      if (service && typeof service.list === 'function') list = service.list() || [];
+    } catch (error) {
+      this.lastError = String(error?.message || error);
+    }
+    return list.filter((agent) => agent && !isSubagent(agent));
+  }
+
+  applyConfig(cfg) {
+    this.cfg = cfg;
+    this.proactive.setConfig(cfg);
+    this.keeper.setConfig(cfg);
+  }
+
+  setSession(sessionId, value) {
+    if (!sessionId) return false;
+    const next = { ...this.cfg.sessions };
+    if (value === true) next[sessionId] = true;
+    else delete next[sessionId];
+    this.applyConfig({ ...this.cfg, sessions: next });
+    this.persist();
+    return true;
+  }
+
+  persist() {
+    try {
+      writeConfigFile(publicConfig(this.cfg));
+    } catch {}
+  }
+
+  server() {
+    return this.service('webServer');
+  }
+
+  service(key) {
+    try {
+      if (typeof this.ctx.get === 'function') {
+        const value = this.ctx.get(key);
+        if (value) return value;
+      }
+    } catch {}
+    return this.ctx?.[key];
+  }
+
+  rejectUntrusted(req, res) {
+    try {
+      const conn = this.service('connection');
+      if (!conn || typeof conn.requestRejection !== 'function') return false;
+      const code = conn.requestRejection(req);
+      if (code === undefined || code === null || code === false) return false;
+      res.statusCode = typeof code === 'number' ? code : 403;
+      res.end();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  snapshot() {
+    return {
+      ...this.proactive.snapshot(),
+      config: publicConfig(this.cfg),
+      keepNotify: this.cfg.notify,
+      /** 会话栏「未读提醒」点直接查这个。 */
+      unread: this.keeper.pendingSnapshot(),
+    };
+  }
+
+  registerRoutes() {
+    const server = this.server();
+    if (!server || typeof server.register !== 'function') {
+      this.ctx?.logger?.warn?.('[session-keeper] 当前 profile 没有 webServer：设置页和对话框按钮不可用（巡视本身照常）');
+      return () => {};
+    }
+    const wrap = (route) => {
+      const inner = route.handler;
+      return {
+        ...route,
+        handler: async (req, res) => {
+          if (this.rejectUntrusted(req, res)) return;
+          try {
+            return await inner(req, res);
+          } catch (error) {
+            this.sendJson(res, 500, { ok: false, error: String(error?.message || error) });
+          }
+        },
+      };
+    };
+    const disposers = [];
+    disposers.push(server.register(wrap({
+      kind: 'exact',
+      path: ROUTE_BASE + '/state',
+      handler: (req, res) => this.sendJson(res, 200, this.snapshot()),
+    })));
+    disposers.push(server.register(wrap({
+      kind: 'exact',
+      path: ROUTE_BASE + '/config',
+      handler: (req, res) => this.handleConfig(req, res),
+    })));
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      for (const dispose of disposers) {
+        try {
+          dispose?.();
+        } catch {}
+      }
+    };
+  }
+
+  sendJson(res, code, payload) {
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    res.writeHead(code, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': String(body.length),
+    });
+    res.end(body);
+  }
+
+  async handleConfig(req, res) {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method === 'GET') {
+      this.sendJson(res, 200, {
+        ok: true,
+        config: publicConfig(this.cfg),
+        defaults: publicConfig(normalize(DEFAULTS)),
+      });
+      return;
+    }
+    if (method !== 'POST') {
+      this.sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      return;
+    }
+    const body = await readJson(req);
+    if (!body || typeof body !== 'object') {
+      this.sendJson(res, 400, { ok: false, error: 'invalid json' });
+      return;
+    }
+
+    // 单个会话开关：会话栏与工具行按钮都走这条，避免整份 sessions 来回覆盖。
+    if (body.action === 'session') {
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
+      if (!sessionId) {
+        this.sendJson(res, 400, { ok: false, error: '缺少 sessionId' });
+        return;
+      }
+      this.setSession(sessionId, body.value === true ? true : body.value === false ? false : null);
+      this.sendJson(res, 200, { ok: true, config: publicConfig(this.cfg), state: this.snapshot() });
+      return;
+    }
+
+    if (body.action === 'reset') {
+      const defaults = publicConfig(normalize(DEFAULTS));
+      writeConfigFile(defaults);
+      this.applyConfig(normalize({ ...DEFAULTS, ...this.patchConfig }));
+      this.proactive.lastFireAt = Date.now();
+      this.startTimer();
+      this.sendJson(res, 200, { ok: true, config: publicConfig(this.cfg), defaults });
+      return;
+    }
+
+    if (body.action === 'trigger') {
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
+      const result = this.proactive.triggerNow(sessionId || null);
+      this.sendJson(res, result.ok ? 200 : 409, { ...result, state: this.snapshot() });
+      return;
+    }
+
+    const patch = body.patch && typeof body.patch === 'object' ? body.patch : body;
+    const next = { ...publicConfig(this.cfg), ...pickKnown(patch) };
+    if (Object.prototype.hasOwnProperty.call(patch, 'sessions')) {
+      next.sessions = normalizeSessions(patch.sessions);
+    }
+    const saved = writeConfigFile(next);
+    this.applyConfig(normalize({ ...DEFAULTS, ...this.patchConfig, ...saved }));
+    this.startTimer();
+    this.sendJson(res, 200, {
+      ok: true,
+      config: publicConfig(this.cfg),
+      defaults: publicConfig(normalize(DEFAULTS)),
+      state: this.snapshot(),
+    });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 配置读写                                                            */
+/* ------------------------------------------------------------------ */
+
+const CONFIG_KEYS = [
+  'mode', 'intervalMin', 'idleMin', 'maxPerDay', 'tickSec', 'sessions',
+  'notify', 'summaryHours', 'summaryCooldownMin', 'minUserMessages',
+  'auditHours', 'marketHours', 'memoryPaths', 'opsDir', 'pendingTtlSec', 'wake',
+];
+
+export function publicConfig(cfg) {
+  const out = {};
+  for (const key of CONFIG_KEYS) out[key] = cfg[key];
+  return out;
+}
+
+function pickKnown(patch) {
+  const out = {};
+  for (const key of CONFIG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(patch, key)) out[key] = patch[key];
+  }
+  return out;
+}
+
+function readConfigFile() {
+  try {
+    const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeConfigFile(next) {
+  try {
+    fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
+    const tmp = CONFIG_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmp, CONFIG_FILE);
+  } catch {}
+  return next;
+}
+
+function readJson(req) {
+  return new Promise((resolve) => {
+    let data = '';
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 65536) {
+        req.destroy();
+        resolve(null);
+        return;
+      }
+      data += chunk;
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(data || 'null'));
+      } catch {
+        resolve(null);
+      }
+    });
+    req.on('error', () => resolve(null));
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 工具：只开关「当前会话」的自动唤醒                                    */
+/* 2026-12-13 从 auto-wake 迁来：QQ 自定义菜单发一句指令，模型调它开关当前会话 */
+/* 不暴露任意 sessionId —— 只认 exec.agent 自己的 id，改不到别人的会话。     */
+/* ------------------------------------------------------------------ */
+
+function makeAutoWakeTool(proactive) {
+  return {
+    name: 'auto_wake_set',
+    description:
+      '开关当前会话的自动唤醒。开启后，当前会话空闲够久会被自动唤醒一次；关闭后不再自动唤醒。'
+      + '只影响当前会话，不改其他会话，也不动全局设置。',
+    parameters: {
+      type: 'object',
+      properties: {
+        enabled: { type: 'boolean', description: 'true 开启，false 关闭' },
+      },
+      required: ['enabled'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          sessionId: { type: 'string' },
+          enabled: { type: 'boolean' },
+        },
+        required: ['ok', 'sessionId', 'enabled'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.ok
+          ? `当前会话的自动唤醒已${value.enabled ? '开启' : '关闭'}。`
+          : '没拿到当前会话，自动唤醒没有改动。',
+      }],
+    },
+    async execute(args, exec) {
+      const enabled = args?.enabled === true;
+      const sessionId = agentIdOf(exec?.agent);
+      if (!sessionId) return { ok: false, sessionId: '', enabled: false };
+      proactive.setSession(sessionId, enabled);
+      return { ok: true, sessionId, enabled };
+    },
+  };
+}
