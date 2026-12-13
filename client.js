@@ -427,7 +427,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'dsk-set' },
         h('style', null, CSS),
         h('h3', null, '会话看护'),
-        h('p', { className: 'dsk-lead' },
+        h('p', { className: 'lead' },
           '一个插件管两件事：会话空闲够久时自动唤醒一次；会话开工时查记忆有没有更新、开场自查、超时催总结。',
           '唤醒按会话开关，新会话默认关闭；看护默认关闭，打开后对当前会话生效。'),
 
