@@ -345,7 +345,22 @@ export class Keeper {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       try {
         const st = fs.statSync(file);
-        if (st.size > NOTICE_LOG_MAX) fs.renameSync(file, file + '.1');
+        if (st.size > NOTICE_LOG_MAX) {
+          // 2026-12-18：.1 被占用时回退到带时间戳的名字，避免轮转永远失败、日志无限长
+          const rotated = []
+          try { fs.renameSync(file, file + '.1'); rotated.push(file + '.1') } catch {
+            try { fs.renameSync(file, file + '.1.' + Date.now()); } catch {}
+          }
+          // 最多留 3 个轮转文件，清掉更老的（读目录失败就算了）
+          try {
+            const dir = path.dirname(file)
+            const base = path.basename(file)
+            const olds = fs.readdirSync(dir).filter((n) => n === base + '.1' || n.startsWith(base + '.1.')).sort()
+            for (const n of olds.slice(0, Math.max(0, olds.length - 3))) {
+              try { fs.rmSync(path.join(dir, n), { force: true }) } catch {}
+            }
+          } catch {}
+        }
       } catch {}
       const line = JSON.stringify({
         at: new Date().toISOString(),
