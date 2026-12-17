@@ -255,14 +255,17 @@ export class SessionKeeper {
     if (value === true) next[sessionId] = true;
     else delete next[sessionId];
     this.applyConfig({ ...this.cfg, sessions: next });
-    this.persist();
-    return true;
+    return this.persist();
   }
 
   persist() {
     try {
       writeConfigFile(publicConfig(this.cfg));
-    } catch {}
+      return true;
+    } catch (e) {
+      this.lastError = '配置写入失败：' + (e?.message || e);
+      return false;
+    }
   }
 
   server() {
@@ -383,14 +386,25 @@ export class SessionKeeper {
         this.sendJson(res, 400, { ok: false, error: '缺少 sessionId' });
         return;
       }
-      this.setSession(sessionId, body.value === true ? true : body.value === false ? false : null);
+      const ok = this.setSession(sessionId, body.value === true ? true : body.value === false ? false : null);
+      if (!ok) {
+        this.sendJson(res, 500, { ok: false, error: this.lastError || '写入配置失败' });
+        return;
+      }
       this.sendJson(res, 200, { ok: true, config: publicConfig(this.cfg), state: this.snapshot() });
       return;
     }
 
     if (body.action === 'reset') {
       const defaults = publicConfig(normalize(DEFAULTS));
-      writeConfigFile(defaults);
+      // 2026-12-17：不再把默认空值写进配置文件（会把 cordis patch 里的 opsDir/memoryPaths
+      // 永久盖成空串）。直接删配置文件，让 patchConfig + DEFAULTS 生效。
+      try {
+        if (fs.existsSync(CONFIG_FILE)) fs.rmSync(CONFIG_FILE, { force: true });
+      } catch (e) {
+        this.sendJson(res, 500, { ok: false, error: '恢复默认失败：' + (e?.message || e) });
+        return;
+      }
       this.applyConfig(normalize({ ...DEFAULTS, ...this.patchConfig }));
       this.proactive.lastFireAt = Date.now();
       this.startTimer();
@@ -407,10 +421,14 @@ export class SessionKeeper {
 
     const patch = body.patch && typeof body.patch === 'object' ? body.patch : body;
     const next = { ...publicConfig(this.cfg), ...pickKnown(patch) };
-    if (Object.prototype.hasOwnProperty.call(patch, 'sessions')) {
-      next.sessions = normalizeSessions(patch.sessions);
+    // 2026-12-17：普通保存不再接受 sessions 整表覆盖（会话开关只走 action:'session'）
+    let saved;
+    try {
+      saved = writeConfigFile(next);
+    } catch (e) {
+      this.sendJson(res, 500, { ok: false, error: '写入配置失败：' + (e?.message || e) });
+      return;
     }
-    const saved = writeConfigFile(next);
     this.applyConfig(normalize({ ...DEFAULTS, ...this.patchConfig, ...saved }));
     this.startTimer();
     this.sendJson(res, 200, {
@@ -441,6 +459,7 @@ export function publicConfig(cfg) {
 function pickKnown(patch) {
   const out = {};
   for (const key of CONFIG_KEYS) {
+    if (key === 'sessions') continue; // 会话开关单独走 action:'session'
     if (Object.prototype.hasOwnProperty.call(patch, key)) out[key] = patch[key];
   }
   return out;
@@ -457,31 +476,33 @@ function readConfigFile() {
 }
 
 function writeConfigFile(next) {
-  try {
-    fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
-    const tmp = CONFIG_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
-    fs.renameSync(tmp, CONFIG_FILE);
-  } catch {}
+  // 2026-12-17：写盘失败不再吞掉（原来接口仍返回 ok:true，重启后配置全丢）
+  fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
+  const tmp = `${CONFIG_FILE}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+  fs.renameSync(tmp, CONFIG_FILE);
   return next;
 }
 
 function readJson(req) {
   return new Promise((resolve) => {
-    let data = '';
+    // 2026-12-17：按 Buffer 收集再解码（逐块 += chunk 会把多字节汉字从中间切开），
+    // 超 64KB 不再 destroy（在已销毁 socket 上写 400 会二次异常）
+    const chunks = [];
     let size = 0;
+    let tooBig = false;
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > 65536) {
-        req.destroy();
-        resolve(null);
+        tooBig = true;
         return;
       }
-      data += chunk;
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
     });
     req.on('end', () => {
+      if (tooBig) { resolve(null); return; }
       try {
-        resolve(JSON.parse(data || 'null'));
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'));
       } catch {
         resolve(null);
       }
@@ -532,8 +553,8 @@ function makeAutoWakeTool(keeper) {
       if (!sessionId) return { ok: false, sessionId: '', enabled: false };
       // 走 SessionKeeper.setSession：同步 proactive / keeper 两份 cfg 并落盘，
       // 否则工具开关只改到唤醒实例，设置页读到的还是旧值、重启后丢失。
-      keeper.setSession(sessionId, enabled);
-      return { ok: true, sessionId, enabled };
+      const ok = keeper.setSession(sessionId, enabled);
+      return { ok, sessionId, enabled };
     },
   };
 }

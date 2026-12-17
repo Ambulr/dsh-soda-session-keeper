@@ -78,7 +78,7 @@ export class Proactive {
     if (now - this.lastFireAt < this.cfg.intervalMin * 60000) return;
     if (this.firedToday >= this.cfg.maxPerDay) return;
 
-    const target = this.pickTarget(agents);
+    const target = this.pickTarget(agents, now);
     if (!target) return;
     const id = agentIdOf(target);
     const quietMs = now - (this.lastActive.get(id) ?? now);
@@ -108,10 +108,14 @@ export class Proactive {
     return this.ctx?.[key];
   }
 
-  pickTarget(agents) {
+  pickTarget(agents, now = Date.now(), minIdleMs = this.cfg.idleMin * 60000) {
     const idle = agents.filter((agent) => {
       const id = agentIdOf(agent);
-      return agent.status === 'idle' && id && this.sessionEnabled(id);
+      // 2026-12-17 修：先按空闲时长过滤再挑「最近活跃」—— 原来先挑最近活跃再判门槛，
+      // 刚闲下来的会话会把安静很久的其它会话全挡住（饿死）。
+      const last = this.lastActive.get(id);
+      const quiet = now - (last ?? now);
+      return agent.status === 'idle' && id && this.sessionEnabled(id) && quiet >= minIdleMs;
     });
     if (idle.length === 0) return null;
     // 最近活跃的优先。多会话时把话喊给一个你根本没在看的旧会话，既看不见又白烧一轮。
@@ -123,7 +127,7 @@ export class Proactive {
     return idle[0];
   }
 
-  fire(agent, now, quietMs) {
+  fire(agent, now, quietMs, manual = false) {
     const text = buildPrompt(this.cfg, now, quietMs, this.firedToday + 1);
     const message = createUserMessage(text);
     let ok = false;
@@ -142,8 +146,11 @@ export class Proactive {
       this.lastError = error;
       return false;
     }
-    this.lastFireAt = now;
-    this.firedToday += 1;
+    // 2026-12-17：手动触发不消耗当天配额、也不推后下一次自动判定
+    if (!manual) {
+      this.lastFireAt = now;
+      this.firedToday += 1;
+    }
     const id = agentIdOf(agent);
     if (id) {
       this.lastActive.set(id, now);
@@ -169,13 +176,13 @@ export class Proactive {
       if (!target) return { ok: false, error: '该会话当前不处于空闲状态，无法触发' };
       if (!this.sessionEnabled(sessionId)) return { ok: false, error: '该会话尚未开启自动唤醒' };
     } else {
-      target = this.pickTarget(agents);
+      target = this.pickTarget(agents, Date.now(), 0);
       if (!target) return { ok: false, error: '当前没有已开启且空闲的会话，无法触发' };
     }
     const now = Date.now();
     const id = agentIdOf(target);
     const quietMs = now - (this.lastActive.get(id) ?? now);
-    const fired = this.fire(target, now, quietMs);
+    const fired = this.fire(target, now, quietMs, true);
     return fired
       ? { ok: true, quietMin: Math.max(1, Math.round(quietMs / 60000)) }
       : { ok: false, error: this.lastError || '唤醒失败' };
@@ -307,6 +314,19 @@ export function titleOf(agent) {
 
 export function isSubagent(agent) {
   try {
+    if (!agent) return false;
+    // 2026-12-17 修（H1）：DSH 真实 Agent 没有 parent/depth 字段。
+    // 官方判深度是 dsh-subagent 的 delegationDepthOf：
+    //   Math.max(agent.session.header.delegationDepth ?? 0, agent.options.subagentDepth ?? 0)
+    // 子代理 header 另有 origin:'subagent' 和 parentSession。
+    const h = agent.session?.header || agent.session || {};
+    if (h.origin === 'subagent') return true;
+    if (h.parentSession != null || h.parentSessionId != null) return true;
+    const dh = Number(h.delegationDepth ?? 0);
+    if (Number.isFinite(dh) && dh > 0) return true;
+    const od = Number(agent.options?.subagentDepth ?? 0);
+    if (Number.isFinite(od) && od > 0) return true;
+    // 兼容旧字段（测试 mock / 旧版）
     if (agent.parent != null) return true;
     if (typeof agent.depth === 'number' && agent.depth > 0) return true;
     if (typeof agent.delegationDepth === 'number' && agent.delegationDepth > 0) return true;

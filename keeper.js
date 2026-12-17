@@ -33,14 +33,14 @@ const NOTICE_LOG_MAX = 2 * 1024 * 1024;
 function noticeLogFile() {
   const override = process.env.DSH_SESSION_KEEPER_LOG;
   if (typeof override === 'string' && override.trim()) return override.trim();
-  return path.join(os.homedir(), '.dsh', NOTICE_LOG_NAME);
+  return path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), NOTICE_LOG_NAME);
 }
 
 function stateFile() {
   // 显式覆盖给自测用，别让测试写真实的家目录
   const override = process.env.DSH_SESSION_KEEPER_STATE;
   if (typeof override === 'string' && override.trim()) return override.trim();
-  return path.join(os.homedir(), '.dsh', STATE_FILE_NAME);
+  return path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), STATE_FILE_NAME);
 }
 
 const MEMORY_EXT = new Set(['.md', '.json', '.txt']);
@@ -105,7 +105,8 @@ export class Keeper {
     const cwd = cwdOf(agent);
     const roots = this.cfg.memoryPaths.length ? this.cfg.memoryPaths : defaultMemoryPaths(cwd);
     const snapshot = scanMemory(roots, cwd);
-    if (!snapshot.count) return;
+    // 2026-12-17：根目录还在但文件全被删了 → 照样走 changed 报 removed（原来 count===0 直接 return）
+    if (!snapshot.count && !rootsExist(roots, cwd)) return;
 
     const rec = this.record(sid);
     const prev = rec.memoryFiles || {};
@@ -175,8 +176,12 @@ export class Keeper {
 
   queue(agent, text) {
     const id = agentIdOf(agent);
-    if (!id) return;
-    this.pending.set(id, { text, at: Date.now() });
+    if (!id || !text) return;
+    const cur = this.pending.get(id);
+    // 2026-12-17 修（H6）：同一会话已有待投递提醒时合并而不是覆盖 ——
+    // 同一 tick 里 checkMemory 和 maybeSummary 各排一条，原来只留最后一条，前一条永久丢。
+    if (cur) this.pending.set(id, { text: cur.text + '\n\n' + text, at: cur.at });
+    else this.pending.set(id, { text, at: Date.now() });
   }
 
   hasPending(sessionId) {
@@ -225,7 +230,7 @@ export class Keeper {
     const cwd = cwdOf(agent);
     const roots = this.cfg.memoryPaths.length ? this.cfg.memoryPaths : defaultMemoryPaths(cwd);
     const snapshot = scanMemory(roots, cwd);
-    if (!snapshot.count) return;
+    if (!snapshot.count && !rootsExist(roots, cwd)) return;
 
     const rec = this.record(sid);
     // 有基线才算「老会话」；旧状态里只有 memoryStamp 没有 files 的，补一次基线、不误报全量
@@ -428,7 +433,9 @@ export class Keeper {
     if (now - (rec.lastSummaryPromptAt ?? 0) < this.cfg.summaryCooldownMin * 60000) return;
 
     rec.lastSummaryPromptAt = now;
-    rec.lastSummaryAt = anchor;
+    // 2026-12-17 修（H7）：上次总结/催促时间记「现在」，不是过去锚点。
+    // 原来记 anchor（13 小时前的收工时间）→ 写完总结过 1 小时冷却又被当成 13 小时没总结再催。
+    rec.lastSummaryAt = now;
     saveState(this.state);
 
     const hours = lastAt ? Math.round((anchor - lastAt) / 3600e3) : Math.round(this.cfg.summaryHours);
@@ -485,12 +492,21 @@ export class Keeper {
 /* ------------------------------------------------------------------ */
 
 function readState() {
+  const file = stateFile();
   try {
-    const j = JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
     return j && typeof j === 'object' && j.sessions && typeof j.sessions === 'object'
       ? { sessions: j.sessions }
       : { sessions: {} };
-  } catch {
+  } catch (e) {
+    // 2026-12-17：坏状态文件先留一份 .corrupt-<ts> 备份，再按空状态继续（原来静默清空）
+    try {
+      if (fs.existsSync(file)) {
+        const bak = `${file}.corrupt-${Date.now()}`;
+        fs.copyFileSync(file, bak);
+        console.error(`[session-keeper] 状态文件解析失败（${e?.message || e}），已备份到 ${bak}，按空状态继续`);
+      }
+    } catch {}
     return { sessions: {} };
   }
 }
@@ -498,8 +514,13 @@ function readState() {
 function saveState(state) {
   try {
     fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
-    fs.writeFileSync(stateFile(), JSON.stringify(state, null, 2) + '\n', 'utf8');
-  } catch {}
+    // 2026-12-17：tmp + rename 原子写，避免写一半截断把全部会话基线丢掉
+    const tmp = `${stateFile()}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, stateFile());
+  } catch (e) {
+    console.error('[session-keeper] 状态写入失败：' + (e?.message || e));
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -515,18 +536,25 @@ function defaultMemoryPaths(cwd) {
  * 递归扫目录，把文本类文件收进 { 相对路径: mtimeMs }。
  * 相对 cwd 存（工作区外的路径保留绝对路径），报名字时好认。
  */
-function collectFiles(target, cwd, out) {
+function collectFiles(target, cwd, out, seen = new Set()) {
   let st;
   try {
-    st = fs.statSync(target);
+    // lstat：不跟随符号链接 / junction，避免把整盘当记忆目录扫
+    st = fs.lstatSync(target);
   } catch {
     return;
   }
+  if (st.isSymbolicLink()) return;
   if (st.isFile()) {
     if (MEMORY_EXT.has(path.extname(target).toLowerCase())) out[relOf(target, cwd)] = st.mtimeMs;
     return;
   }
   if (!st.isDirectory()) return;
+  try {
+    const real = fs.realpathSync(target).toLowerCase();
+    if (seen.has(real)) return;
+    seen.add(real);
+  } catch {}
   let entries = [];
   try {
     entries = fs.readdirSync(target, { withFileTypes: true });
@@ -535,8 +563,17 @@ function collectFiles(target, cwd, out) {
   }
   for (const entry of entries) {
     if (entry.name.startsWith('.')) continue;
-    collectFiles(path.join(target, entry.name), cwd, out);
+    collectFiles(path.join(target, entry.name), cwd, out, seen);
   }
+}
+
+/** roots 里是否还有至少一个根路径存在（用于区分「全删」和「目录本身不在」） */
+function rootsExist(roots, cwd) {
+  for (const root of roots) {
+    const abs = path.isAbsolute(root) ? root : path.resolve(cwd || process.cwd(), root);
+    try { if (fs.existsSync(abs)) return true; } catch {}
+  }
+  return false;
 }
 
 function relOf(file, cwd) {
@@ -715,11 +752,20 @@ function countTurns(session) {
   } catch {
     return 0;
   }
-  let n = 0;
+  // 2026-12-17 修（L1）：原来 turn/start 和 user/message 都 +1（插件注入的 notice 也算），
+  // 一场 24 轮 / 75 条消息的会话被算成 99。现在优先数「真实用户消息」，
+  // 拿不到来源信息就退回 turn/start。
+  let turns = 0;
+  let realUser = 0;
   for (const event of events) {
     try {
-      if (event?.type === 'turn/start' || event?.type === 'user/message') n += 1;
+      if (event?.type === 'turn/start') turns += 1;
+      if (event?.type === 'user/message') {
+        const src = event?.data?.message?.source ?? event?.data?.source ?? event?.source;
+        const kind = src?.kind;
+        if (!kind || kind === 'user') realUser += 1;
+      }
     } catch {}
   }
-  return n;
+  return realUser || turns;
 }

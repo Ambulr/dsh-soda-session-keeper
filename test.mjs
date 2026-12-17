@@ -564,6 +564,89 @@ async function main() {
     check('已落盘', saved.sessions['s-tool'] === true, JSON.stringify(saved.sessions));
   }
 
+  console.log('\n[审计修复 2026-12-17] 子代理真字段 / 队列合并 / 总结锚点 / 饿死 / 全删');
+  {
+    skew = 0;
+    // 前面的 [工具] 用例落盘过配置文件（notify:false），会把后面 apply 的 notify 覆盖成 false
+    try { fs.rmSync(path.join(process.env.DSH_HOME, 'dsh-session-keeper.json'), { force: true }); } catch {}
+    const { isSubagent } = await import('./proactive.js');
+    check('isSubagent：真 header origin 判子代理', isSubagent({ id: 'x', session: { header: { origin: 'subagent' } } }) === true);
+    check('isSubagent：delegationDepth>0 判子代理', isSubagent({ id: 'x', session: { header: { delegationDepth: 1 } } }) === true);
+    check('isSubagent：options.subagentDepth>0 判子代理', isSubagent({ id: 'x', options: { subagentDepth: 2 }, session: { header: {} } }) === true);
+    check('isSubagent：普通会话不误判', isSubagent({ id: 'x', options: {}, session: { header: { cwd: 'Z:\\work' } } }) === false);
+    const work = path.join(tmp, 'fix-work');
+    fs.mkdirSync(path.join(work, '记忆'), { recursive: true });
+    const main = makeAgent('session-main-x', 'idle', { cwd: work });
+    const subReal = makeAgent('session-sub-x', 'idle', { cwd: work });
+    subReal.session.header = { cwd: work, origin: 'subagent', delegationDepth: 1, parentSession: 'session-main-x' };
+    const ctx = makeCtx({ list: [main, subReal] });
+    const sk = apply(ctx, { ...BASE, sessions: { 'session-main-x': true, 'session-sub-x': true } });
+    check('liveAgents 过滤真字段子代理', sk.proactive.liveAgents().length === 1 && sk.proactive.liveAgents()[0].id === 'session-main-x');
+
+    // H6：同一会话排队两条提醒不覆盖
+    sk.keeper.queue(main, '第一条提醒');
+    sk.keeper.queue(main, '第二条提醒');
+    check('queue 合并两条', sk.keeper.pending.get('session-main-x')?.text.includes('第一条提醒') && sk.keeper.pending.get('session-main-x')?.text.includes('第二条提醒'));
+
+    // M4：刚闲下来的会话不挡住安静很久的会话
+    sk.proactive.setSession('session-main-x', true);
+    sk.proactive.setSession('session-sub-x', true);
+    const now = Date.now();
+    const oldIdle = makeAgent('session-old-idle', 'idle', { cwd: work });
+    const newIdle = makeAgent('session-new-idle', 'idle', { cwd: work });
+    sk.proactive.setSession('session-old-idle', true);
+    sk.proactive.setSession('session-new-idle', true);
+    sk.proactive.lastActive.set('session-old-idle', now - 2 * 3600e3);
+    sk.proactive.lastActive.set('session-new-idle', now - 30e3); // BASE idleMin=1 分钟
+    const picked = sk.proactive.pickTarget([newIdle, oldIdle], now);
+    check('pickTarget 不再饿死老会话', picked && picked.id === 'session-old-idle');
+  }
+  {
+    // H7：催促后 lastSummaryAt 记现在，冷却过后不会立刻再催
+    const { work, sid } = makeWork({ auditHoursAgo: 1 });
+    const agent = makeAgent(sid, 'running', { cwd: work, log: [{ type: 'turn/start' }, { type: 'turn/start' }] });
+    const ctx = makeCtx({ list: [agent] });
+    const sk = apply(ctx, { ...BASE, notify: true, summaryHours: 12, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
+    const now = Date.now();
+    sk.keeper.state = { sessions: { [sid]: { lastSummaryAt: now - 13 * 3600e3, lastSummaryPromptAt: 0 } } };
+    sk.keeper.maybeSummary(agent, now);
+    const rec = sk.keeper.state.sessions[sid];
+    check('催促后 lastSummaryAt 记现在', rec.lastSummaryAt >= now - 2000, `lastSummaryAt=${rec.lastSummaryAt} now=${now}`);
+    const firstText = sk.keeper.pending.get(sid)?.text || '';
+    check('真的排了一条总结提醒', firstText.includes('没总结'));
+    rec.lastSummaryPromptAt = now - 2 * 3600e3; // 冷却已过
+    sk.keeper.maybeSummary(agent, now);
+    check('写完总结不会立刻再催', (sk.keeper.pending.get(sid)?.text || '') === firstText);
+  }
+  {
+    // M13：记忆文件全删（根目录还在）要报 removed
+    const { work, sid } = makeWork({ auditHoursAgo: 1 });
+    const agent = makeAgent(sid, 'running', { cwd: work });
+    const ctx = makeCtx({ list: [agent] });
+    const sk = apply(ctx, { ...BASE, notify: true, summaryHours: 9999, opsDir: path.join(work, '项目', '已成型', 'dsh-restore') });
+    sk.tick(); // 首次：建基线
+    agent.status = 'idle';
+    sk.tick(); // 收工
+    fs.rmSync(path.join(work, '记忆', 'MEMORY.md'));
+    fs.rmSync(path.join(work, 'AGENTS.md'));
+    agent.status = 'running';
+    sk.tick(); // 开工 → 应报删了文件
+    const text = [...sk.keeper.pending.values()].map((x) => x.text).join('\n');
+    check('全删记忆文件也报（含「删」）', text.includes('（删）'), text.slice(0, 120));
+  }
+  {
+    // M2：坏状态文件留备份，不静默清空
+    const corrupt = path.join(tmp, 'corrupt-state.json');
+    fs.writeFileSync(corrupt, '{ not json', 'utf8');
+    const oldState = process.env.DSH_SESSION_KEEPER_STATE;
+    process.env.DSH_SESSION_KEEPER_STATE = corrupt;
+    const ctx = makeCtx({ list: [] });
+    apply(ctx, { ...BASE });
+    process.env.DSH_SESSION_KEEPER_STATE = oldState;
+    const baks = fs.readdirSync(tmp).filter((n) => n.startsWith('corrupt-state.json.corrupt-'));
+    check('坏状态文件被备份', baks.length >= 1, JSON.stringify(baks));
+  }
+
   try {
     fs.rmSync(tmp, { recursive: true, force: true });
   } catch {}

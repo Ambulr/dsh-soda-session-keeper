@@ -107,6 +107,8 @@ window.__ModuleLoader__.load({
       let snapshot = null;
       const listeners = new Set();
       let started = false;
+      let timer = null;
+      let inFlight = false;
 
       const publish = function (data) {
         snapshot = data;
@@ -116,13 +118,21 @@ window.__ModuleLoader__.load({
       };
 
       const load = function () {
+        if (inFlight) return;
+        inFlight = true;
         getJson('/state')
           .then(publish)
           .catch(function (err) {
             try { console.warn('[会话看护] 读取 /dsh-session-keeper/state 失败：', err); } catch {}
           })
           .finally(function () {
-            if (started && listeners.size > 0) window.setTimeout(load, POLL_MS);
+            inFlight = false;
+            // 2026-12-17：原来的 refresh() 会再起一条轮询链（每次 refresh 多一条）。
+            // 现在同一时刻只允许一条链：timer 记下来，错过就换。
+            if (started && listeners.size > 0) {
+              if (timer) window.clearTimeout(timer);
+              timer = window.setTimeout(load, POLL_MS);
+            }
             else started = false;
           });
       };
@@ -138,7 +148,11 @@ window.__ModuleLoader__.load({
         },
         get() { return snapshot; },
         apply(data) { if (data) publish(data); },
-        refresh() { if (!started) started = true; load(); },
+        refresh() {
+          if (!started) { started = true; load(); return; }
+          if (timer) { window.clearTimeout(timer); timer = null; }
+          if (!inFlight) load();
+        },
       };
     })();
 
@@ -169,6 +183,14 @@ window.__ModuleLoader__.load({
 
     function setSession(sessionId, value) {
       return postJson('/config', { action: 'session', sessionId, value });
+    }
+
+    // 2026-12-17：设置页草稿不包含 sessions —— 会话开关走独立的 action:'session'。
+    // 原来 draft 带着整份 sessions 快照，期间在列表里切过开关再点「保存」会把旧值盖回去。
+    function draftFrom(cfg) {
+      const copy = Object.assign({}, cfg || {});
+      delete copy.sessions;
+      return copy;
     }
 
     /* ---------------- 设置面板 ---------------- */
@@ -250,7 +272,7 @@ window.__ModuleLoader__.load({
 
       React.useEffect(function () { reload(); }, [reload]);
       React.useEffect(function () {
-        if (config && !draft) setDraft(Object.assign({}, config));
+        if (config && !draft) setDraft(draftFrom(config));
       }, [config, draft]);
 
       const persistShowChip = function (next) {
@@ -281,7 +303,7 @@ window.__ModuleLoader__.load({
         postJson('/config', { patch: draft })
           .then(function (data) {
             if (!data || data.ok !== true) throw new Error((data && data.error) || '保存失败');
-            setDraft(Object.assign({}, data.config));
+            setDraft(draftFrom(data.config));
             store.apply(data.state);
             setNotice({ kind: 'ok', text: '已保存，立即生效。' });
           })
@@ -296,7 +318,7 @@ window.__ModuleLoader__.load({
         postJson('/config', { action: 'reset' })
           .then(function (data) {
             if (!data || data.ok !== true) throw new Error('恢复失败');
-            setDraft(Object.assign({}, data.config));
+            setDraft(draftFrom(data.config));
             store.refresh();
             setNotice({ kind: 'ok', text: '已恢复默认值（会话开关一并清空）。' });
           })
