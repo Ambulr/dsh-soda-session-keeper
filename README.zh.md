@@ -101,3 +101,15 @@ node test.mjs
 ## 许可
 
 MIT
+
+
+## 选配：digest（非主根会话抓包，默认关，2.4.0）
+
+`config.digest = { enabled: false, afterHours: 12, mainWorkspace: "D:\\work" }`。开启后只做两件事：① 在 `session/event` 上抓「cwd ≠ 主工作区且非 subagent」会话每轮结束时的 user 文本 + assistant 最终可见文本，append 到 `~/.dsh/session-digest/spool/<sessionId>.jsonl`；② 每天第一次见到任意 `turn/start` 时扫一遍 spool：距上次有效总结 ≥ `afterHours` 且有更新的回合 → 写进 `~/.dsh/session-digest/digest-queue.json` 待摘要 worker 消费。纯本机文件、零模型调用、**不发任何 QQ 消息**。默认关；不写死本机路径。
+
+## 可选搭配（都是单装可用的 dsh-soda 家族）
+
+- [dsh-soda-restore](https://github.com/Ambulr/dsh-soda-restore)：自检 / 归档 / 会话总结命名 / 版本对账 / 收尾（wrap-up）；digest 入队的摘要可交给它的 `session-summary` 口径消费。
+- [dsh-soda-market-radar](https://github.com/Ambulr/dsh-soda-market-radar)：盯 GitHub 市场 PR/CI/评论，有变化唤醒空闲会话。
+- [dsh-soda-github-upload](https://github.com/Ambulr/dsh-soda-github-upload)：插件 / skill 一键发布到 GitHub。
+- [soda-memory-seed](https://github.com/Ambulr/soda-memory-seed)：记忆框架脱敏版。

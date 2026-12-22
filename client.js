@@ -12,7 +12,7 @@
 // 会话栏可能同时渲染几十行，每行各开一个 3 秒轮询会把网关打满，
 // 所以状态走模块级共享 store：一份轮询，所有订阅者共用。
 window.__ModuleLoader__.load({
-  id: 'dsh-soda-session-keeper',
+  id: '@local/dsh-session-keeper',
   factory(require) {
     const React = require('react');
     const h = React.createElement;

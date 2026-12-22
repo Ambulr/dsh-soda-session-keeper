@@ -20,6 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Proactive, agentIdOf, isSubagent } from './proactive.js';
 import { Keeper } from './keeper.js';
+import { DigestWatcher, normalizeDigest, DIGEST_DEFAULTS } from './digest.js';
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
 const CONFIG_FILE = path.join(DSH_HOME, 'dsh-session-keeper.json');
@@ -56,6 +57,8 @@ export const DEFAULTS = {
   pendingTtlSec: 30,
   /** true = followup 唤醒；false = inject 只塞上下文 */
   wake: true,
+  /** 2026-12-23（2.4.0）选配 digest：非主根会话抓包 → spool → 每日首次巡检入队（默认关；不发 QQ、不调模型） */
+  digest: { ...DIGEST_DEFAULTS },
 };
 
 export function apply(ctx, config) {
@@ -63,6 +66,7 @@ export function apply(ctx, config) {
   // 设置页写的那份优先于 patch；patch 优先于内置默认值。
   const cfg = normalize({ ...DEFAULTS, ...patchConfig, ...readConfigFile() });
   const keeper = new SessionKeeper(ctx, cfg, patchConfig);
+  const digest = new DigestWatcher(() => keeper.cfg);
   ctx.effect(() => keeper.start());
   ctx.tools.register(makeAutoWakeTool(keeper));
 
@@ -95,6 +99,7 @@ export function apply(ctx, config) {
   // 这是「开工开头就能看到」——不用等下一个工具结果，也不靠轮询撞运气。
   if (typeof ctx.on === 'function') {
     ctx.on('session/event', (session, event) => {
+      try { if (digest && event) digest.onEvent(session, event); } catch (error) { keeper.keeper.lastError = 'digest: ' + String(error?.message || error); }
       try {
         if (!event || event.type !== 'turn/start') return;
         const sid = typeof session?.id === 'string' ? session.id : '';
@@ -151,6 +156,7 @@ export function normalize(config) {
     tickSec: Math.max(5, Math.trunc(num(raw.tickSec, DEFAULTS.tickSec, 5))),
     sessions: normalizeSessions(raw.sessions),
     notify: raw.notify === true,
+    digest: normalizeDigest(raw.digest),
     summaryHours: Math.max(1, Math.trunc(num(raw.summaryHours, DEFAULTS.summaryHours, 1))),
     summaryCooldownMin: Math.max(5, Math.trunc(num(raw.summaryCooldownMin, DEFAULTS.summaryCooldownMin, 5))),
     minUserMessages: Math.max(1, Math.trunc(num(raw.minUserMessages, DEFAULTS.minUserMessages, 1))),
