@@ -21,6 +21,8 @@ import path from 'node:path';
 import { Proactive, agentIdOf, isSubagent } from './proactive.js';
 import { Keeper } from './keeper.js';
 import { DigestWatcher, normalizeDigest, DIGEST_DEFAULTS } from './digest.js';
+import { normalizeQQArchive, archiveOldQQSessions, QQARCHIVE_DEFAULTS } from './qqarchive.js';
+import { spawnSync } from 'node:child_process';
 
 const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
 const CONFIG_FILE = path.join(DSH_HOME, 'dsh-session-keeper.json');
@@ -59,6 +61,8 @@ export const DEFAULTS = {
   wake: true,
   /** 2026-12-23（2.4.0）选配 digest：非主根会话抓包 → spool → 每日首次巡检入队（默认关；不发 QQ、不调模型） */
   digest: { ...DIGEST_DEFAULTS },
+  /** 2026-12-23（2.5.0）选配：QQ 公开根自动封存（默认关；满期+有效总结才搬，白名单/活 agent 不搬） */
+  qqArchive: { ...QQARCHIVE_DEFAULTS },
 };
 
 export function apply(ctx, config) {
@@ -68,6 +72,34 @@ export function apply(ctx, config) {
   const keeper = new SessionKeeper(ctx, cfg, patchConfig);
   const digest = new DigestWatcher(() => keeper.cfg);
   ctx.effect(() => keeper.start());
+  // 2026-12-23（2.5.0）选配：QQ 公开根自动封存 —— 每 10 分钟看一眼（节流 1 小时），默认关
+  if (typeof ctx.effect === 'function') {
+    const qqStateFile = path.join(DSH_HOME, 'keeper-qqarchive-state.json');
+    const runQQArchive = () => {
+      try {
+        const cfgNow = keeper.cfg || {};
+        const qa = normalizeQQArchive(cfgNow.qqArchive);
+        if (!qa.enabled || !qa.archiveDir) return;
+        const base = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+        const liveRoot = qa.liveRoot || path.join(base, 'sessions', '--Z-dsh-home-qq-public-workspace--');
+        let st = {}; try { st = JSON.parse(fs.readFileSync(qqStateFile, 'utf8')); } catch {}
+        const now = Date.now();
+        if (st.lastAt && now - st.lastAt < 3600e3) return;
+        let liveIds = [];
+        try { liveIds = (keeper.liveAgents ? keeper.liveAgents() : []).map((a) => a?.session?.id).filter(Boolean); } catch {}
+        const res = archiveOldQQSessions({ liveRoot, archiveDir: qa.archiveDir, afterHours: qa.afterHours, whitelist: qa.whitelist, liveIds, now });
+        st = { lastAt: now, at: new Date(now).toISOString(), moved: res.moved, fresh: res.fresh, whitelisted: res.whitelisted, live: res.live, pendingSummary: res.pendingSummary, failed: res.failed };
+        try { fs.writeFileSync(qqStateFile, JSON.stringify(st, null, 1), 'utf8'); } catch {}
+        if (res.moved.length && qa.indexScript) { try { spawnSync(process.execPath, [qa.indexScript, 'index'], { stdio: 'ignore', timeout: 60000 }); } catch {} }
+      } catch (error) { try { keeper.keeper.lastError = 'qqArchive: ' + String(error?.message || error); } catch {} }
+    };
+    ctx.effect(() => {
+      const timer = setInterval(runQQArchive, 10 * 60 * 1000);
+      if (timer.unref) timer.unref();
+      runQQArchive();
+      return () => { try { clearInterval(timer); } catch {} };
+    });
+  }
   ctx.tools.register(makeAutoWakeTool(keeper));
 
   // 提醒优先挂到「工具结果」后面（和 todo-nag 同一套 tools/post-execute 机制）：
@@ -157,6 +189,7 @@ export function normalize(config) {
     sessions: normalizeSessions(raw.sessions),
     notify: raw.notify === true,
     digest: normalizeDigest(raw.digest),
+    qqArchive: normalizeQQArchive(raw.qqArchive),
     summaryHours: Math.max(1, Math.trunc(num(raw.summaryHours, DEFAULTS.summaryHours, 1))),
     summaryCooldownMin: Math.max(5, Math.trunc(num(raw.summaryCooldownMin, DEFAULTS.summaryCooldownMin, 5))),
     minUserMessages: Math.max(1, Math.trunc(num(raw.minUserMessages, DEFAULTS.minUserMessages, 1))),

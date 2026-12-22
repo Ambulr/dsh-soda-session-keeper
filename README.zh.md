@@ -113,3 +113,8 @@ MIT
 - [dsh-soda-market-radar](https://github.com/Ambulr/dsh-soda-market-radar)：盯 GitHub 市场 PR/CI/评论，有变化唤醒空闲会话。
 - [dsh-soda-github-upload](https://github.com/Ambulr/dsh-soda-github-upload)：插件 / skill 一键发布到 GitHub。
 - [soda-memory-seed](https://github.com/Ambulr/soda-memory-seed)：记忆框架脱敏版。
+
+
+## 选配：QQ 公开根自动封存（默认关，2.5.0）
+
+`config.qqArchive = { enabled:false, afterHours:72, archiveDir:"", liveRoot:"", whitelist:[], indexScript:"" }`。开启后插件每 10 分钟看一次（节流 1 小时）：扫 QQ 公开活会话根里满 `afterHours`、SUMMARY 有效（手写或带 `autoSource` 的自动稿）、不在 `whitelist`、且当前没有活 agent 持有的会话，`rename` 进 `<archiveDir>/<原根名>/`；空占位/没写的不搬。若给了 `indexScript` 且搬了东西，会跑 `node <indexScript> index` 重建归档索引。默认关；不写死本机路径、不发 QQ。

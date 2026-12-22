@@ -1,6 +1,6 @@
 {
   "name": "dsh-soda-session-keeper",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "type": "module",
   "description": "Session keeper for DeepSeek Harness: per-session idle auto-wake plus memory-change notices, a boot self-check and summary nudges.",
   "exports": {
@@ -21,7 +21,8 @@
     "README.md",
     "README.zh.md",
     "LICENSE",
-    "digest.js"
+    "digest.js",
+    "qqarchive.js"
   ],
   "dsh": {
     "bundle": {
