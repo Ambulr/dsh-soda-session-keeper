@@ -84,3 +84,36 @@ test('每日首次巡检：spool 有新回合且 ≥12h 没总结 → 入队；�
   const q2 = JSON.parse(fs.readFileSync(path.join(home, 'session-digest', 'digest-queue.json'), 'utf8'));
   assert.deepEqual(q2.items.map((x) => x.sessionId).sort(), ['session-new', 'session-old']);
 });
+
+test('2.5.1：摘要 worker 的 cwd 不抓包也不入队；excludeCwds 显式排除同样生效', () => {
+  const home = tmp(); const now = Date.now();
+  const wdir = 'D:\\work\\临时\\backfill\\work';
+  const cfgDir = path.join(home, 'session-digest');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  // digest 插件的 config.json 里写着 worker 的 cwd —— keeper 自动读取并排除
+  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ cwd: wdir }), 'utf8');
+  const w = mk(home, { enabled: true, mainWorkspace: 'D:\\work' }, now);
+  const worker = { id: 'session-worker', header: { cwd: wdir, delegationDepth: 0 } };
+  const other = { id: 'session-other', header: { cwd: 'D:\\work\\其他会话', delegationDepth: 0 } };
+  const u = { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '读素材写 JSON' }] } };
+  const a = { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'DONE' }] } } };
+  const end = { type: 'turn/end', data: {} };
+  for (const e of [u, a, end]) w.onEvent(worker, e);
+  for (const e of [u, a, end]) w.onEvent(other, e);
+  const spool = path.join(cfgDir, 'spool');
+  assert.equal(fs.existsSync(path.join(spool, 'session-worker.jsonl')), false);
+  assert.equal(fs.existsSync(path.join(spool, 'session-other.jsonl')), true);
+  // 历史残留的 worker spool（cwd 是 worker 目录）巡检时也不入队；别的照常入队
+  fs.writeFileSync(path.join(spool, 'session-oldworker.jsonl'), JSON.stringify({ sessionId: 'session-oldworker', cwd: wdir, ts: now - 13 * 3600e3, user: ['x'], assistant: 'DONE' }) + '\n', 'utf8');
+  fs.writeFileSync(path.join(spool, 'session-other.jsonl'), JSON.stringify({ sessionId: 'session-other', cwd: 'D:\\work\\其他会话', ts: now - 13 * 3600e3, user: ['x'], assistant: '回答' }) + '\n', 'utf8');
+  const r = w.dailyCheck();
+  assert.equal(r.added, 1);
+  const q = JSON.parse(fs.readFileSync(path.join(cfgDir, 'digest-queue.json'), 'utf8'));
+  assert.deepEqual(q.items.map((x) => x.sessionId), ['session-other']);
+  // 显式配置 excludeCwds 也能排除（给别的机器 / 别的 worker 目录留口子）
+  const w2 = mk(home, { enabled: true, excludeCwds: ['E:\\another-worker'] }, now);
+  const x = { id: 'session-xx', header: { cwd: 'E:\\another-worker', delegationDepth: 0 } };
+  for (const e of [u, a, end]) w2.onEvent(x, e);
+  assert.equal(fs.existsSync(path.join(spool, 'session-xx.jsonl')), false);
+  assert.deepEqual(normalizeDigest({ excludeCwds: [' E:\\a ', '', 3] }).excludeCwds, ['E:\\a']);
+});

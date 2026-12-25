@@ -105,7 +105,8 @@ MIT
 
 ## 选配：digest（非主根会话抓包，默认关，2.4.0）
 
-`config.digest = { enabled: false, afterHours: 12, mainWorkspace: "D:\\work" }`。开启后只做两件事：① 在 `session/event` 上抓「cwd ≠ 主工作区且非 subagent」会话每轮结束时的 user 文本 + assistant 最终可见文本，append 到 `~/.dsh/session-digest/spool/<sessionId>.jsonl`；② 每天第一次见到任意 `turn/start` 时扫一遍 spool：距上次有效总结 ≥ `afterHours` 且有更新的回合 → 写进 `~/.dsh/session-digest/digest-queue.json` 待摘要 worker 消费。纯本机文件、零模型调用、**不发任何 QQ 消息**。默认关；不写死本机路径。
+`config.digest = { enabled: false, afterHours: 12, mainWorkspace: "D:\\work", excludeCwds: [] }`。开启后只做两件事：① 在 `session/event` 上抓「cwd ≠ 主工作区且非 subagent」会话每轮结束时的 user 文本 + assistant 最终可见文本，append 到 `~/.dsh/session-digest/spool/<sessionId>.jsonl`；② 每天第一次见到任意 `turn/start` 时扫一遍 spool：距上次有效总结 ≥ `afterHours` 且有更新的回合 → 写进 `~/.dsh/session-digest/digest-queue.json` 待摘要 worker 消费。纯本机文件、零模型调用、**不发任何 QQ 消息**。默认关；不写死本机路径。
+- 2.5.1：摘要 worker 不抓也不入队 —— 自动读 `~/.dsh/session-digest/config.json` 的 `cwd`（digest 插件给 worker 用的目录），另外可用 `digest.excludeCwds` 显式列要排除的 cwd；`scanQueue` 也会按 spool 记录的 cwd 跳过历史残留的 worker spool。免得 worker 自己被当成待摘要会话再生一层 worker。
 
 ## 可选搭配（都是单装可用的 dsh-soda 家族）
 

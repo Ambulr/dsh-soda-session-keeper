@@ -1,8 +1,9 @@
 {
-  "name": "dsh-soda-session-keeper",
-  "version": "2.5.0",
+  "name": "@local/dsh-session-keeper",
+  "version": "2.5.1",
+  "private": true,
   "type": "module",
-  "description": "Session keeper for DeepSeek Harness: per-session idle auto-wake plus memory-change notices, a boot self-check and summary nudges.",
+  "description": "DSH 会话看护：空闲唤醒 + 开工记忆提醒 + 开场自查 + 超时催总结，一个插件一套轮询。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -13,16 +14,13 @@
     "index.js",
     "proactive.js",
     "keeper.js",
+    "digest.js",
+    "qqarchive.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
-    "icon.svg",
-    "README.md",
-    "README.zh.md",
-    "LICENSE",
-    "digest.js",
-    "qqarchive.js"
+    "icon.svg"
   ],
   "dsh": {
     "bundle": {

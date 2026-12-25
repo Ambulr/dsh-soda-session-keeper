@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
 
-export const DIGEST_DEFAULTS = { enabled: false, afterHours: 12, mainWorkspace: '', spoolDir: '', queueFile: '' };
+export const DIGEST_DEFAULTS = { enabled: false, afterHours: 12, mainWorkspace: '', spoolDir: '', queueFile: '', excludeCwds: [] };
 
 export function normalizeDigest(raw) {
   const r = raw && typeof raw === 'object' ? raw : {};
@@ -21,6 +21,7 @@ export function normalizeDigest(raw) {
     mainWorkspace: typeof r.mainWorkspace === 'string' ? r.mainWorkspace.trim() : '',
     spoolDir: typeof r.spoolDir === 'string' ? r.spoolDir.trim() : '',
     queueFile: typeof r.queueFile === 'string' ? r.queueFile.trim() : '',
+    excludeCwds: Array.isArray(r.excludeCwds) ? r.excludeCwds.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()) : [],
   };
 }
 
@@ -73,10 +74,26 @@ export class DigestWatcher {
   queueFile(c) { return c.queueFile || path.join(this.base, 'digest-queue.json') }
   stateFile() { return path.join(this.base, 'keeper-digest-state.json') }
 
+  /** 2026-12-26（2.5.1）：不抓摘要 worker 自己的会话 —— 它们替别人写 SUMMARY，再被抓包就会自激循环。
+   *  来源：配置 digest.excludeCwds + 自动读 ~/.dsh/session-digest/config.json 里的 cwd（digest 插件给它建 worker 用的目录）。 */
+  excludedCwds(c = this.cfg()) {
+    const list = Array.isArray(c.excludeCwds) ? c.excludeCwds.slice() : [];
+    try {
+      const dc = JSON.parse(fs.readFileSync(path.join(this.base, 'config.json'), 'utf8'));
+      if (typeof dc?.cwd === 'string' && dc.cwd.trim()) list.push(dc.cwd.trim());
+    } catch {}
+    const out = new Set();
+    for (const p of list) { try { out.add(path.resolve(String(p)).toLowerCase()); } catch {} }
+    return out;
+  }
+
   isNonMain(session, c) {
     const cwd = session?.header?.cwd || session?.meta?.cwd || session?.cwd;
     if (typeof cwd !== 'string' || !cwd.trim()) return null;
-    if (c.mainWorkspace) { try { if (path.resolve(cwd).toLowerCase() === path.resolve(c.mainWorkspace).toLowerCase()) return null; } catch { return null } }
+    let cwdKey = '';
+    try { cwdKey = path.resolve(cwd).toLowerCase(); } catch { return null; }
+    if (c.mainWorkspace) { try { if (path.resolve(c.mainWorkspace).toLowerCase() === cwdKey) return null; } catch { return null } }
+    if (this.excludedCwds(c).has(cwdKey)) return null;
     if ((session?.header?.delegationDepth ?? 0) > 0) return null;
     return cwd;
   }
@@ -154,12 +171,16 @@ export class DigestWatcher {
     let queue = { updatedAt: '', items: [] };
     try { queue = JSON.parse(fs.readFileSync(this.queueFile(c), 'utf8')); } catch {}
     const old = new Map((Array.isArray(queue.items) ? queue.items : []).map((x) => [x.sessionId, x]));
+    const skipCwds = this.excludedCwds(c);
     let added = 0;
     for (const f of files) {
       const sid = f.replace(/\.jsonl$/, '');
       let recs = [];
       try { recs = fs.readFileSync(path.join(dir, f), 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) } catch { continue }
       if (!recs.length) continue;
+      // 2.5.1：残留的 worker spool 也不入队（按 spool 里记的 cwd 兜底）
+      const recCwd = String(recs[recs.length - 1].cwd || '').trim();
+      if (recCwd) { try { if (skipCwds.has(path.resolve(recCwd).toLowerCase())) continue; } catch {} }
       const latestTs = Math.max(...recs.map((r) => Number(r.ts) || 0));
       const firstTs = Math.min(...recs.map((r) => Number(r.ts) || 0));
       const sdir = this.findSessionDir(sid);
