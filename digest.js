@@ -142,7 +142,8 @@ export class DigestWatcher {
   }
 
   readState() { try { return JSON.parse(fs.readFileSync(this.stateFile(), 'utf8')); } catch { return {} } }
-  saveState(s) { try { fs.mkdirSync(this.base, { recursive: true }); fs.writeFileSync(this.stateFile(), JSON.stringify(s, null, 1), 'utf8'); } catch {} }
+  // 2026-12-26（2.5.2）：原子写（tmp + rename）—— 写一半被杀不会留坏 JSON 把 lastCheckDate 丢掉
+  saveState(s) { try { fs.mkdirSync(this.base, { recursive: true }); const tmp = this.stateFile() + '.tmp-' + process.pid; fs.writeFileSync(tmp, JSON.stringify(s, null, 1), 'utf8'); fs.renameSync(tmp, this.stateFile()); } catch {} }
 
   findSessionDir(sid) {
     try {
@@ -185,6 +186,10 @@ export class DigestWatcher {
       const firstTs = Math.min(...recs.map((r) => Number(r.ts) || 0));
       const sdir = this.findSessionDir(sid);
       const sum = sdir ? readSummaryFile(sdir) : { ok: false, kind: 'none', summarizedAtMs: 0 };
+      // 2026-12-26（2.5.2，v2.0 全量自检 D1）：手写 SUMMARY 一律不自动重写。
+      // 之前只比 latestTs 与 summarizedAt：营业 SOP 先写总结再收尾，收尾的 turn/end 比总结晚 4–15 秒，
+      // 被误判成「总结之后又有新回合」→ worker 整份覆盖手写稿（12-24 实测 3 场被改成 handwritten:no）。
+      if (sum.ok && sum.kind === 'handwritten') continue;
       const lastSum = sum.ok ? (sum.summarizedAtMs || 0) : 0;
       if (lastSum && latestTs <= lastSum) continue; // 没有比上次总结更新的回合
       const since = lastSum || firstTs;
@@ -197,7 +202,7 @@ export class DigestWatcher {
     }
     queue.updatedAt = new Date(now).toISOString();
     if (added || queue.items.length) {
-      try { fs.mkdirSync(this.base, { recursive: true }); fs.writeFileSync(this.queueFile(c), JSON.stringify(queue, null, 1), 'utf8'); } catch {}
+      try { fs.mkdirSync(this.base, { recursive: true }); const qf = this.queueFile(c); const tmp = qf + '.tmp-' + process.pid; fs.writeFileSync(tmp, JSON.stringify(queue, null, 1), 'utf8'); fs.renameSync(tmp, qf); } catch {}
     }
     return { added, pending: queue.items.length };
   }

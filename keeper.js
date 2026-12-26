@@ -459,7 +459,7 @@ export class Keeper {
       lines.push(
         '现在跑一次总结命名，别问，直接做：',
         '',
-        '  node 项目/已成型/dsh-restore/scripts/session-summary.mjs ' + shortId(sid) + ' "一眼能看懂的标题" "结论与关键发现，不写过程流水"',
+        '  node 代码/dsh-restore/scripts/session-summary.mjs ' + shortId(sid) + ' "一眼能看懂的标题" "结论与关键发现，不写过程流水"',
         '',
         '写完回一句就行，不用展开。',
       );

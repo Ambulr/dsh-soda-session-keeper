@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-session-keeper",
-  "version": "2.5.1",
+  "version": "2.5.2",
   "private": true,
   "type": "module",
   "description": "DSH 会话看护：空闲唤醒 + 开工记忆提醒 + 开场自查 + 超时催总结，一个插件一套轮询。",
